@@ -41,7 +41,11 @@ NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 # Agent-side dialogs the terminal does not classify as blocked: a pi security scanner, and pi's Ask User
 # dialog (Rex reports it as working). Its box footer reads "... enter submit • ..." (questions form) or
 # "alt+o hide • enter select • ..." (single select); "Ask User" itself stays in the tail after the answer.
-PROMPT_MARKERS = ("Allow execution?", "enter submit •", "enter select •", "alt+o hide")
+# Those footer fragments count only on a boxed line (ending in the box edge): a worker that cats this
+# script or its tests prints them in plain lines.
+PROMPT_MARKERS = ("Allow execution?",)
+BOXED_PROMPT_MARKERS = ("enter submit •", "enter select •", "alt+o hide")
+BOX_EDGE = "│"
 CHECK_SEC = 30
 STALL_SEC = 600
 ORCH = "orchestrator"
@@ -488,8 +492,11 @@ def rex_block(target):
 def rex_status_records(target):
     """The block's program-status records, or None when the block is gone."""
     p = run(["rex", "do", "-b", rex_block(target), REX_STATUS_ACTION], check=False)
-    if p.returncode != 0:
+    if p.returncode == 3:
         return None
+    if p.returncode != 0:
+        # Only exit 3 means the block is gone: any other failure must not read as a dead worker.
+        emit({"error": "rex do", "returncode": p.returncode, "stderr": p.stderr.strip()[-500:]}, 1)
     records = hc_json(p.stdout).get("records")
     return [r for r in records if isinstance(r, dict)] if isinstance(records, list) else []
 
@@ -594,6 +601,21 @@ def screen(name):
     # recent-unwrapped is refused while an agent is working; the visible screen always works.
     p = run(["herdr", "agent", "read", name, "--source", "recent-unwrapped", "--lines", "60"], check=False)
     return p.stdout if p.returncode == 0 else visible(name)
+
+
+def prompt_in_tail(text):
+    """Whether a dialog is open: a marker in the last 10 non-empty lines (code or a log higher up can quote one)."""
+    tail = [line for line in text.splitlines() if line.strip()][-10:]
+    return any(marker in line for line in tail for marker in PROMPT_MARKERS) or any(
+        marker in line for line in tail if line.rstrip().endswith(BOX_EDGE) for marker in BOXED_PROMPT_MARKERS)
+
+
+def push_refused(target):
+    """Rex types text and presses Enter whatever is on screen, which would answer an open dialog; herdr refuses."""
+    if backend() != "rex":
+        return False
+    state = agent_status(target)
+    return state == "blocked" or (state == "working" and prompt_in_tail(visible(target)))
 
 
 def send_text(target, text, check=True):
@@ -1293,9 +1315,7 @@ def cmd_wait(a):
             done("over_budget", screen=screen(rec["name"]))
         if state == "working":
             current = visible(rec["name"])
-            # Only the last 10 non-empty lines are live: code or a log higher up can quote a marker.
-            tail = [line for line in current.splitlines() if line.strip()][-10:]
-            if any(marker in line for line in tail for marker in PROMPT_MARKERS):
+            if prompt_in_tail(current):
                 done("blocked", screen=current)
             screen_sig = re.sub(r"[^A-Za-z]+", "", current)
             now = time.time()
@@ -1366,15 +1386,17 @@ def send_one(sender, recipient, kind, src, message_id, live_status=None):
         id_file.touch()
     pushed = False
     # The orchestrator is not inside `wait` when a worker finishes: poke its pane. herdr rejects
-    # the prompt (agent_blocked) before sending any key if a dialog is open, so mail then stays in the inbox.
+    # the prompt (agent_blocked) before sending any key if a dialog is open, so mail then stays in the inbox;
+    # push_refused makes rex do the same.
     if recipient == ORCH and kind in PUSH_KINDS and record_path(sender).is_file() and load(sender).get("orch_pane"):
         text = f"Message from {sender} ({kind}): run `nakama inbox` and act on it."
-        pushed = send_text(load(sender)["orch_pane"], text, check=False).returncode == 0
+        orch_pane = load(sender)["orch_pane"]
+        pushed = not push_refused(orch_pane) and send_text(orch_pane, text, check=False).returncode == 0
     # herdr hands a prompt to a working agent too (probed on pi): the pointer reaches it mid-task.
     if recipient != ORCH and (agent_status(recipient) if live_status is None else live_status) is not None:
         rel = dest.relative_to(load(recipient)["worktree"])
         text = f"Message from {sender} ({kind}): read {rel} and act on it. It overrides task.md where they conflict."
-        pushed = send_text(recipient, text, check=False).returncode == 0
+        pushed = not push_refused(recipient) and send_text(recipient, text, check=False).returncode == 0
     return {"to": recipient, "from": sender, "kind": kind, "status": "sent", "file": str(dest), "pushed": pushed}
 
 

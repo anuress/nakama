@@ -168,7 +168,10 @@ elif cmd == "do":
     if block in rex.get("missing", []):
         print("Error: block target not found", file=sys.stderr)
         sys.exit(3)
-    state = rex.get("agent_state", "idle")
+    if rex.get("do_rc"):
+        print("Error: rex server unreachable", file=sys.stderr)
+        sys.exit(rex["do_rc"])
+    state = rex.get("block_states", {}).get(block, rex.get("agent_state", "idle"))
     record = {"state": state, "app": "pi"}
     if rex.get("kind"):
         record["kind"] = rex["kind"]
@@ -1496,8 +1499,8 @@ print(json.dumps({"result": {"agent": {"agent_status": "idle"}}}))
         out = self.launch()
         self.task(out)
         self.nakama("prompt", out["name"], "task.md")
-        for footer in (" tab/shift+tab questions \u2022 enter submit \u2022 shift+enter/ctrl+j newline",
-                       "  alt+o hide \u2022 enter select \u2022 esc clear/cancel \u2022 ctrl+c cancel"):
+        for footer in (" Th\u2502 tab/shift+tab questions \u2022 enter submit \u2022 shift+enter/ctrl+j newline \u2502",
+                       " Th\u2502  alt+o hide \u2022 enter select \u2022 esc clear/cancel \u2022 ctrl+c cancel \u2502"):
             self.set_state(status="working", screen=f"\u280f Ask User Pick a color\n{footer}\n\u2514")
             res = self.nakama("wait", out["name"], "--timeout", "0")[1]
             self.assertEqual(res["status"], "blocked", footer)
@@ -4623,7 +4626,7 @@ class NakamaRexTest(unittest.TestCase):
         rc, sent = self.nakama("send", "orchestrator", "done", self.msg(), env=worker)
         self.assertEqual(rc, 0, sent)
         self.assertTrue(sent["pushed"])
-        calls = self.rex_calls()
+        calls = [c for c in self.rex_calls() if c[0] in ("send", "send-key")]
         self.assertEqual(calls[0][:4], ["send", "-b", self.CALLER, "--"])
         self.assertIn(out["name"], calls[0][4])
         self.assertEqual(calls[1], ["send-key", "-b", self.CALLER, "enter"])
@@ -4659,6 +4662,75 @@ class NakamaRexTest(unittest.TestCase):
             res = self.nakama("wait", out["name"], "--timeout", "0")[1]
             self.assertEqual(res["status"], "blocked", footer)
             self.assertIn("Ask User", res["screen"])
+
+    def test_dialog_footer_text_in_plain_lines_is_not_blocked(self):
+        # A worker that cats this script or its tests prints the footer fragments outside any box.
+        out = self.launch()
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        plain = ('PROMPT_MARKERS = ("enter submit \u2022", "enter select \u2022", "alt+o hide")\n'
+                 "tab/shift+tab questions \u2022 enter submit \u2022 shift+enter newline\n"
+                 "\u2022 esc cancel \u2022 alt+o hide \u2022 ctrl+c cancel\n")
+        self.set_rex(agent_state="working", screen=plain)
+        self.assertEqual(self.nakama("wait", out["name"], "--timeout", "0")[1]["status"], "running")
+
+    def open_dialog(self, out):
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        self.set_rex(agent_state="working", screen=self.OUTPUT + "   \u2502 alt+o hide \u2022 enter select \u2502\n"
+                     + self.ASK_USER)
+        self.rex_log.write_text("")
+
+    def test_send_does_not_type_into_an_open_ask_user_dialog(self):
+        out = self.launch()
+        self.open_dialog(out)
+        rc, sent = self.nakama("send", out["name"], "info", self.msg())
+        self.assertEqual(rc, 0, sent)
+        self.assertFalse(sent["pushed"])
+        self.assertTrue(Path(sent["file"]).is_file())  # the mail stays in the worker's inbox
+        self.assertFalse(any(c[0] in ("send", "send-key") for c in self.rex_calls()))
+
+    def test_send_still_pushes_to_a_working_agent_without_a_dialog(self):
+        out = self.launch()
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        self.set_rex(agent_state="working", screen="plain work output\n")
+        sent = self.nakama("send", out["name"], "info", self.msg())[1]
+        self.assertTrue(sent["pushed"])
+        self.assertTrue(any(c[0] == "send-key" for c in self.rex_calls()))
+
+    def test_done_mail_does_not_poke_an_orchestrator_that_is_blocked(self):
+        out = self.launch()
+        self.set_rex(block_states={self.CALLER: "blocked"})
+        self.rex_log.write_text("")
+        worker = {**self.env, "NAKAMA_AGENT": out["name"]}
+        sent = self.nakama("send", "orchestrator", "done", self.msg(), env=worker)[1]
+        self.assertFalse(sent["pushed"])
+        self.assertFalse(any(c[0] in ("send", "send-key") for c in self.rex_calls()))
+
+    def test_pause_forces_a_worker_whose_note_could_not_be_delivered(self):
+        out = self.launch()
+        self.open_dialog(out)
+        rc, res = self.nakama("pause", out["name"], "--timeout", "30")
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["status"], "paused_forced")
+        calls = self.rex_calls()
+        self.assertFalse(any(c[0] == "send" for c in calls))
+        self.assertIn(["send-key", "-b", "block:b9", "ctrl+c", "ctrl+c"], calls)
+        self.assertEqual(calls[-1], ["block", "close", "block:b9"])
+
+    def test_a_rex_do_failure_other_than_not_found_is_an_error_not_a_dead_worker(self):
+        out = self.launch()
+        self.set_rex(do_rc=4)
+        rc, res = self.nakama("list")
+        self.assertEqual(rc, 1)
+        self.assertEqual(res["returncode"], 4)
+        self.assertIn("unreachable", res["stderr"])
+        self.task(out)
+        self.rex_log.write_text("")
+        rc, res = self.nakama("resume", out["name"])
+        self.assertEqual(rc, 1)
+        self.assertFalse(any(c[0] in ("window", "block") and c[1] in ("new", "close") for c in self.rex_calls()))
 
     def test_working_agent_without_a_dialog_is_not_blocked(self):
         out = self.launch()
