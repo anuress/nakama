@@ -1,11 +1,11 @@
 ---
 name: nakama
-description: Run one pi or Claude Code worker (builder, reviewer, researcher, or any custom role) in a herdr pane on any model, with the nakama CLI and the .agent/<name>/ file contract. Use when you need a subagent, or when nakama-orchestrate sends you here. Requires a herdr TUI pane (HERDR_ENV=1) or a Herdr app terminal (HC_TERMINAL_ID).
+description: Run one pi or Claude Code worker (builder, reviewer, researcher, or any custom role) in a herdr pane on any model, with the nakama CLI and the .agent/<name>/ file contract. Use when you need a subagent, or when nakama-orchestrate sends you here. Requires a herdr TUI pane (HERDR_ENV=1), a Herdr app terminal (HC_TERMINAL_ID) or a Rex block (REX_BLOCK).
 ---
 
 # nakama
 
-Run `herdr --skill` once per session for herdr itself (Herdr app: `hc --skill`). Every `nakama` command prints one JSON object. Exit 2 = usage error or not inside a herdr pane or Herdr app terminal: stop and tell the user. If anything looks misconfigured, run `nakama doctor` and show its fixes. Orchestrator session defaults to `HERDR_PANE_ID`; set `NAKAMA_SESSION` to preserve it when restarting in a new pane.
+Run `herdr --skill` once per session for herdr itself (Herdr app: `hc --skill`; Rex: `rex skill show`). Every `nakama` command prints one JSON object. Exit 2 = usage error or not inside a herdr pane, Herdr app terminal or Rex block: stop and tell the user. If anything looks misconfigured, run `nakama doctor` and show its fixes. Orchestrator session defaults to `HERDR_PANE_ID`; set `NAKAMA_SESSION` to preserve it when restarting in a new pane.
 
 ## Roles
 `nakama roles` prints the roster with each role's file path. A role is a markdown file: frontmatter + persona body. `~/.config/nakama/roles/<role>.md` overrides the bundled one with the same name; add a file to add a role.
@@ -60,7 +60,7 @@ Write task files with your normal file tools into the returned `dir` before prom
 
 A `warnings` field is advisory: the orchestrator decides what to do. A read-mode result also carries `reviewed_head` (HEAD when it was prompted), fixed at its first settled result; before merging, compare it with the branch HEAD.
 
-The one exception: if `launch` returns `blocked` and its `screen` is Claude's "trust this folder" dialog for the worktree nakama just created, send `herdr agent send-keys <name> down enter` (Herdr app: `hc keys <name> down enter`; the dialog's default is "No, exit"; `down` selects "Yes, proceed"). Worktrees of a repo Claude already trusts never show it.
+The one exception: if `launch` returns `blocked` and its `screen` is Claude's "trust this folder" dialog for the worktree nakama just created, send `herdr agent send-keys <name> down enter` (Herdr app: `hc keys <name> down enter`; Rex: `rex send-key -b <pane> down enter`, the `pane` launch returned; the dialog's default is "No, exit"; `down` selects "Yes, proceed"). Worktrees of a repo Claude already trusts never show it.
 
 ## task.md format
 Optionally place `## Steps` between `## Instructions` and `## Acceptance`; each numbered item uses `<n>. <what> — check: <command>`.

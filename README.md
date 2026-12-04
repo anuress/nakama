@@ -58,6 +58,15 @@ workers with `hc run` in the caller's GUI space. Limits for now: `--layout split
 (`session start`, `takeover`, `session about`) need the herdr TUI, and a GUI worker's tab keeps the default
 title. `HERDR_ENV=1` wins when both are set.
 
+## Rex blocks
+
+Inside a [Rex](https://www.superlogical.com/rex) block (`REX_BLOCK` set, `rex` 1.0.0 or newer) nakama starts
+each worker in a background tab with `rex window new` (`--layout split` uses `rex split` beside your block).
+Agent status comes from the terminal's own program-status record, which pi and Claude Code both report; a
+pi Ask User dialog is still reported as `working`, so `nakama wait` spots it on screen and returns `blocked`.
+Named sessions (`session start`, `takeover`, `session about`) need the herdr TUI and `nakama space` the Herdr app. `HERDR_ENV=1`
+wins over `HC_TERMINAL_ID`, which wins over `REX_BLOCK`.
+
 ## Requirements
 
 herdr ≥ 0.9.3 (with `herdr integration install` for each agent CLI you use),

@@ -143,6 +143,46 @@ else:
     sys.exit(2)
 '''
 
+FAKE_REX = r'''#!/usr/bin/env python3
+import json, os, sys
+st = json.load(open(os.environ["FAKE_STATE"]))
+rex = st.get("rex", {})
+args = sys.argv[1:]
+with open(os.environ["FAKE_REX_LOG"], "a") as log:
+    log.write(json.dumps(args) + "\n")
+cmd = args[0] if args else ""
+block = args[args.index("-b") + 1] if "-b" in args else None
+if cmd == "version":
+    print("rex " + rex.get("version", "1.0.0-preview.1") + "\ncommit: abc")
+elif cmd == "window" and args[1] == "new":
+    print(json.dumps({"window_id": "window:w9", "block_ids": ["block:b9"], "revision": 3}))
+elif cmd == "split":
+    print(json.dumps({"block_ids": ["block:s9"], "revision": 3}))
+elif cmd == "window" and args[1] == "ls":
+    print(json.dumps({"windows": rex.get("windows", [{"window_id": "window:w0", "label": "Window 0"}])}))
+elif cmd == "block" and args[1] == "ls":
+    print(json.dumps({"blocks": rex.get("blocks", [{"block_id": "block:b0", "label": "shell"}])}))
+elif cmd == "block" and args[1] == "close":
+    pass
+elif cmd == "do":
+    if block in rex.get("missing", []):
+        print("Error: block target not found", file=sys.stderr)
+        sys.exit(3)
+    state = rex.get("agent_state", "idle")
+    record = {"state": state, "app": "pi"}
+    if rex.get("kind"):
+        record["kind"] = rex["kind"]
+    print(json.dumps({"records": [] if state is None else [record]}))
+elif cmd == "capture":
+    print(rex.get("screen", "SCREEN"))
+elif cmd == "send":
+    sys.exit(rex.get("send_rc", 0))
+elif cmd == "send-key":
+    pass
+else:
+    sys.exit(2)
+'''
+
 FAKE_HERDR_APP = r'''#!/usr/bin/env python3
 import json, os, sys
 st_path = os.environ["FAKE_STATE"]
@@ -186,7 +226,7 @@ class NakamaTest(unittest.TestCase):
         bin_dir = self.bin_dir = self.root / "bin"
         bin_dir.mkdir()
         for name, body in (("herdr", FAKE_HERDR), ("wt", FAKE_WT), ("hc", FAKE_HC),
-                           ("herdr-app", FAKE_HERDR_APP)):
+                           ("herdr-app", FAKE_HERDR_APP), ("rex", FAKE_REX)):
             path = bin_dir / name
             path.write_text(body)
             path.chmod(0o755)
@@ -204,8 +244,8 @@ class NakamaTest(unittest.TestCase):
         self.env = os.environ.copy()
         self.env.pop("NAKAMA_AGENT", None)
         self.env.pop("NAKAMA_SESSION", None)  # a leaked export would make the session tests vacuous
-        for name in ("HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"):
-            self.env.pop(name, None)  # a GUI terminal must not switch the suite to hc
+        for name in ("HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET", "REX_BLOCK"):
+            self.env.pop(name, None)  # a GUI terminal or Rex block must not switch the suite off herdr
         self.env.update({
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "HERDR_ENV": "1",
@@ -1450,6 +1490,17 @@ print(json.dumps({"result": {"agent": {"agent_status": "idle"}}}))
         res = self.nakama("wait", out["name"], "--timeout", "0")[1]
         self.assertEqual(res["status"], "blocked")
         self.assertIn("Allow execution?", res["screen"])
+
+    def test_pi_ask_user_dialog_footer_blocks_a_working_agent(self):
+        # herdr reports pi's Ask User dialog as working too: its footer fragments are shared prompt markers.
+        out = self.launch()
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        for footer in (" tab/shift+tab questions \u2022 enter submit \u2022 shift+enter/ctrl+j newline",
+                       "  alt+o hide \u2022 enter select \u2022 esc clear/cancel \u2022 ctrl+c cancel"):
+            self.set_state(status="working", screen=f"\u280f Ask User Pick a color\n{footer}\n\u2514")
+            res = self.nakama("wait", out["name"], "--timeout", "0")[1]
+            self.assertEqual(res["status"], "blocked", footer)
 
     def test_pause_waits_for_note_then_closes_and_keeps_worktree(self):
         out = self.launch()
@@ -4439,6 +4490,246 @@ class NakamaHcTest(unittest.TestCase):
         rc, out = self.nakama("launch", "builder", "Order Tip", "--kind", "pi", env=env)
         self.assertEqual(rc, 0, out)
         return out
+
+
+class NakamaRexTest(unittest.TestCase):
+    """Rex blocks: the same commands run on rex when REX_BLOCK is set and neither herdr nor hc is."""
+
+    # Borrowed helpers only, as NakamaHcTest does: subclassing would re-run NakamaTest's herdr tests.
+    set_state = NakamaTest.set_state
+    nakama = NakamaTest.nakama
+    calls = NakamaTest.calls
+    launch = NakamaTest.launch
+    task = NakamaTest.task
+    result = NakamaTest.result
+    msg = NakamaTest.msg
+    doctor_env = NakamaTest.doctor_env
+
+    CALLER = "block:01a23c5f-fe88-76f5-819c-3a6deb7b487c"
+    OUTPUT = "\n".join(f"output {i}" for i in range(20)) + "\n"
+    ASK_USER = " \u2820 Ask User Pick a color\n   \u21b3 Pending\u2026 \u00b7 click to show more\n"
+
+    def setUp(self):
+        NakamaTest.setUp(self)
+        self.rex_log = self.root / "rex.jsonl"
+        self.rex_log.write_text("")
+        for name in ("HERDR_ENV", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID"):
+            self.env.pop(name, None)
+        self.env.update({"REX_BLOCK": self.CALLER, "FAKE_REX_LOG": str(self.rex_log),
+                         "NAKAMA_REX_READY_SEC": "0"})  # no real 60 s readiness wait in tests
+
+    def set_rex(self, **rex):
+        st = json.loads(self.state.read_text())
+        st["rex"] = {**st.get("rex", {}), **rex}
+        self.set_state(**st)
+
+    def rex_calls(self):
+        return [json.loads(line) for line in self.rex_log.read_text().splitlines()]
+
+    def record(self, name):
+        return json.loads((Path(self.env["NAKAMA_STATE_DIR"]) / f"{name}.json").read_text())
+
+    def backend_under(self, **env):
+        loader = importlib.machinery.SourceFileLoader("nakama_backend", str(NAKAMA))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        nakama = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, env, clear=True):
+            loader.exec_module(nakama)
+            return nakama.backend(), nakama.caller_pane()
+
+    def test_backend_precedence(self):
+        self.assertEqual(self.backend_under(HERDR_ENV="1", HC_TERMINAL_ID="t1", REX_BLOCK=self.CALLER,
+                                            HERDR_PANE_ID="w1:p1"), ("herdr", "w1:p1"))
+        self.assertEqual(self.backend_under(HC_TERMINAL_ID="t1", REX_BLOCK=self.CALLER), ("hc", "t1"))
+        self.assertEqual(self.backend_under(REX_BLOCK=self.CALLER), ("rex", self.CALLER))
+        self.assertEqual(self.backend_under(HERDR_ENV="0", REX_BLOCK=self.CALLER), ("rex", self.CALLER))
+        self.assertEqual(self.backend_under(HERDR_ENV="0"), (None, None))
+
+    def test_outside_every_backend_the_error_mentions_rex(self):
+        env = {k: v for k, v in self.env.items() if k != "REX_BLOCK"}
+        rc, out = self.nakama("launch", "builder", "Order Tip", "--kind", "pi", env=env)
+        self.assertEqual(rc, 2)
+        self.assertIn("Rex block", out["error"])
+        self.assertIn("REX_BLOCK", out["error"])
+
+    def test_launch_opens_a_background_tab_with_env_flags_and_waits_for_ready(self):
+        out = self.launch()
+        new = next(c for c in self.rex_calls() if c[:2] == ["window", "new"])
+        self.assertEqual(new[:5], ["window", "new", out["name"], "-c", out["worktree"]])
+        self.assertIn("--focus=false", new)
+        self.assertIn("--json", new)
+        env_items = [new[i + 1] for i, arg in enumerate(new) if arg == "--env"]
+        self.assertIn(f"NAKAMA_AGENT={out['name']}", env_items)
+        self.assertTrue(any(item.startswith("GH_CONFIG_DIR=") for item in env_items))
+        self.assertEqual(new[new.index("--") + 1], "pi")
+        self.assertNotIn("env", new[new.index("--") + 1:][:1])  # rex has --env: the command is not env-wrapped
+        self.assertEqual(out["pane"], "block:b9")
+        self.assertEqual(out["status"], "ready")
+        record = self.record(out["name"])
+        self.assertEqual((record["pane"], record["tab"]), ("block:b9", "window:w9"))
+        self.assertEqual(record["orch_pane"], self.CALLER)
+        self.assertEqual(record["session"], "rx-01a23c5f-fe88-76f5-819c-3a6deb7b487c")
+        self.assertIn(["do", "-b", "block:b9", "com.superlogical.terminal.program_status"], self.rex_calls())
+
+    def test_launch_split_layout_splits_beside_the_caller(self):
+        out = self.launch("--layout", "split", "--direction", "down")
+        split = next(c for c in self.rex_calls() if c[0] == "split")
+        self.assertEqual(split[:7], ["split", "-b", self.CALLER, "--split", "below", "-c", out["worktree"]])
+        self.assertEqual(split[split.index("--label") + 1], out["name"])
+        self.assertIn("--focus=false", split)
+        self.assertEqual(out["pane"], "block:s9")
+        self.assertIsNone(self.record(out["name"])["tab"])
+
+    def test_launch_reports_blocked_when_the_agent_is_not_ready(self):
+        for state, reported in (("blocked", "blocked"), ("error", "blocked"), (None, "none")):
+            self.set_rex(agent_state=state)
+            rc, out = self.nakama("launch", "builder", f"Slug {reported}", "--kind", "pi")
+            self.assertEqual(out["status"], "blocked", state)
+            self.assertIn(f"rex status {reported}", out["stderr"])
+
+    def test_agent_states_map_to_nakama_states(self):
+        out = self.launch()
+        expected = {"idle": "idle", "done": "done", "working": "working", "blocked": "blocked",
+                    "error": "blocked", None: None}
+        for rex_state, nakama_state in expected.items():
+            self.set_rex(agent_state=rex_state)
+            self.assertEqual(self.nakama("list")[1]["agents"][0]["state"], nakama_state, rex_state)
+        self.set_rex(agent_state="idle", missing=["block:b9"])
+        self.assertIsNone(self.nakama("list")[1]["agents"][0]["state"])
+
+    def test_prompt_types_the_text_then_presses_enter_in_the_workers_block(self):
+        out = self.launch()
+        self.task(out)
+        rc, sent = self.nakama("prompt", out["name"], "task.md")
+        self.assertEqual(rc, 0, sent)
+        calls = self.rex_calls()
+        typed = next(i for i, c in enumerate(calls) if c[0] == "send")
+        self.assertEqual(calls[typed][:4], ["send", "-b", "block:b9", "--"])
+        self.assertTrue(calls[typed][4].startswith("Read "))
+        self.assertEqual(calls[typed + 1], ["send-key", "-b", "block:b9", "enter"])
+
+    def test_a_failed_send_skips_enter(self):
+        out = self.launch()
+        self.set_rex(send_rc=1)
+        self.rex_log.write_text("")
+        self.task(out)
+        self.assertEqual(self.nakama("prompt", out["name"], "task.md")[0], 1)
+        self.assertFalse(any(c[0] == "send-key" for c in self.rex_calls()))
+
+    def test_worker_done_mail_pokes_the_orchestrator_block(self):
+        out = self.launch()
+        self.rex_log.write_text("")
+        worker = {**self.env, "NAKAMA_AGENT": out["name"]}
+        rc, sent = self.nakama("send", "orchestrator", "done", self.msg(), env=worker)
+        self.assertEqual(rc, 0, sent)
+        self.assertTrue(sent["pushed"])
+        calls = self.rex_calls()
+        self.assertEqual(calls[0][:4], ["send", "-b", self.CALLER, "--"])
+        self.assertIn(out["name"], calls[0][4])
+        self.assertEqual(calls[1], ["send-key", "-b", self.CALLER, "enter"])
+
+    def test_wait_returns_the_result_once_the_agent_settles(self):
+        out = self.launch()
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        Path(self.result(out)).write_text("Status: succeeded\nNext: none\n")
+        self.set_rex(agent_state="working")
+        self.assertEqual(self.nakama("wait", out["name"], "--timeout", "0")[1]["status"], "running")
+        self.set_rex(agent_state="done")
+        self.assertEqual(self.nakama("wait", out["name"], "--timeout", "0")[1]["status"], "succeeded")
+
+    def test_wait_reports_a_vanished_block_as_failed(self):
+        out = self.launch()
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        self.set_rex(missing=["block:b9"])
+        res = self.nakama("wait", out["name"], "--timeout", "0")[1]
+        self.assertEqual((res["status"], res["reason"]), ("failed", "agent or pane gone"))
+
+    def test_ask_user_dialog_on_a_working_agent_reads_as_blocked(self):
+        out = self.launch()
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        footers = ("   \u2502 tab/shift+tab questions \u2022 enter submit \u2022 shift+enter/ctrl+j newline \u2502\n"
+                   "   \u2502 \u2022 esc cancel \u2022 alt+o hide \u2022 ctrl+c cancel \u2502\n",
+                   "   \u2502 type filter \u2022 \u2191\u2193 navigate \u2022 \u2502\n"
+                   "   \u2502 alt+o hide \u2022 enter select \u2022 esc clear/cancel \u2502\n")
+        for footer in footers:
+            self.set_rex(agent_state="working", screen=f"{self.OUTPUT}{footer}{self.ASK_USER}")
+            res = self.nakama("wait", out["name"], "--timeout", "0")[1]
+            self.assertEqual(res["status"], "blocked", footer)
+            self.assertIn("Ask User", res["screen"])
+
+    def test_working_agent_without_a_dialog_is_not_blocked(self):
+        out = self.launch()
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        self.set_rex(agent_state="working", screen="Ask User was mentioned in a log\n\u2713 Write result.md\n")
+        self.assertEqual(self.nakama("wait", out["name"], "--timeout", "0")[1]["status"], "running")
+
+    def test_screen_is_the_last_60_lines_of_the_capture(self):
+        self.set_rex(agent_state="blocked")
+        self.set_rex(screen="\n".join(f"line {i}" for i in range(200)))
+        out = self.launch()
+        shown = out["screen"].splitlines()
+        self.assertEqual((len(shown), shown[0], shown[-1]), (60, "line 140", "line 199"))
+
+    def test_teardown_interrupts_then_closes_the_block(self):
+        out = self.launch()
+        self.assertEqual(self.nakama("teardown", out["name"])[0], 0)
+        calls = self.rex_calls()
+        self.assertIn(["send-key", "-b", "block:b9", "ctrl+c", "ctrl+c"], calls)
+        self.assertEqual(calls[-1], ["block", "close", "block:b9"])
+
+    def test_launch_refuses_a_name_a_live_tab_already_uses(self):
+        self.set_rex(windows=[{"window_id": "window:w5", "label": "b1-order-tip"}])
+        rc, out = self.nakama("launch", "builder", "Order Tip", "--kind", "pi")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out["name"], "b2-order-tip")
+
+    def test_session_start_and_takeover_refuse_on_rex(self):
+        rc, out = self.nakama("session", "start", "cart-rework", "--about", "x")
+        self.assertEqual(rc, 2)
+        self.assertIn("named sessions need the herdr TUI", out["error"])
+        rc, out = self.nakama("takeover", "cart-rework")
+        self.assertEqual(rc, 2)
+        self.assertIn("named sessions need the herdr TUI", out["error"])
+        rc, out = self.nakama("session", "about", "x")
+        self.assertEqual(rc, 2)
+        self.assertIn("named sessions need the herdr TUI", out["error"])
+
+    def test_session_start_refuses_a_name_that_looks_like_a_rex_key(self):
+        herdr_env = {**self.env, "HERDR_ENV": "1", "HERDR_PANE_ID": "w3:p1"}
+        rc, out = self.nakama("session", "start", "rx-01a23c5f-fe88-76f5-819c-3a6deb7b487c", "--about", "x",
+                              env=herdr_env)
+        self.assertEqual(rc, 2)
+        self.assertIn("looks like a herdr pane key", out["error"])
+
+    def test_space_is_refused_on_rex(self):
+        rc, out = self.nakama("space", "MBAN-42")
+        self.assertEqual(rc, 2)
+        self.assertIn("needs the Herdr app", out["error"])
+
+    def rex_doctor_env(self, version="1.0.0-preview.1"):
+        env = self.doctor_env()
+        (self.bin_dir / "herdr").unlink()
+        self.set_rex(version=version)
+        env = {k: v for k, v in env.items() if k not in ("HERDR_ENV", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID")}
+        return {**env, "REX_BLOCK": self.CALLER, "PATH": f"{self.bin_dir}:/usr/bin:/bin"}
+
+    def test_doctor_checks_rex_only_on_rex(self):
+        rc, out = self.nakama("doctor", env=self.rex_doctor_env())
+        self.assertEqual(rc, 0, out)
+        checks = {c["check"]: c["ok"] for c in out["checks"]}
+        self.assertTrue(out["ok"], out)
+        self.assertTrue(checks["rex >= 1.0.0"])
+        self.assertNotIn("herdr pi integration", checks)
+        self.assertNotIn("herdr >= 0.9.3", checks)
+
+    def test_doctor_fails_when_rex_is_too_old(self):
+        rc, out = self.nakama("doctor", env=self.rex_doctor_env(version="0.9.0"))
+        self.assertFalse(out["ok"])
+        self.assertEqual(next(c for c in out["checks"] if c["check"] == "rex >= 1.0.0")["fix"], "install or upgrade Rex")
 
 
 class NakamaSpaceTest(unittest.TestCase):
