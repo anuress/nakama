@@ -3,17 +3,18 @@
 Coding agents work well alone and badly in groups. Hand one a big task and it
 loses the thread; run three side by side and they trample each other's files.
 nakama is a small way to run a *crew*: you split the work, each worker gets its
-own git worktree and its own [herdr](https://herdr.dev) pane, and a different
-model reviews what they build before anything merges.
+own git worktree and its own terminal tab, and a different model reviews what they build before anything merges.
 
 It is deliberately thin: a few skills and one CLI. No daemon, no MCP server, no
-framework to learn. Workers and orchestrator talk through plain files and
-[herdr](https://herdr.dev)'s own prompt and wait commands, so you can watch
-every agent in its pane and step in whenever you like.
+framework to learn. Workers and orchestrator talk through plain files and the
+terminal's own prompt and status commands, so you can watch every agent in its
+tab and step in whenever you like. nakama runs on three terminals:
+[herdr](https://herdr.dev) (the TUI), the Herdr app, and
+[Rex](https://www.superlogical.com/rex).
 
 ## How a session goes
 
-You tell your agent, inside a herdr TUI pane or a Herdr app terminal, "use nakama-orchestrate to …". The
+You tell your agent, inside a herdr TUI pane, a Herdr app terminal or a Rex block, "use nakama-orchestrate to …". The
 orchestrator proposes a split and waits for your OK. For each task it launches
 a worker in a fresh [worktrunk](https://worktrunk.dev) worktree and writes a
 `task.md` describing the goal, the constraints and the exact commands that
@@ -27,7 +28,7 @@ two rounds. Then the work is merged or reported, and each worker's pane is torn
 down. Worktrees are kept until you remove them.
 
 Nothing here assumes the workers are special. A worker is any coding agent CLI
-that herdr can run, given a persona and a file to read.
+the terminal can run and read the state of, given a persona and a file to read.
 
 ### Talking mid-task
 
@@ -39,16 +40,29 @@ orchestrator wakes the orchestrator's `nakama wait`. Workers may only message
 the orchestrator unless their role opts in with `peers: true`. Orchestrator
 inboxes and `nakama send @all` are scoped to the current session, so concurrent
 orchestrators do not consume each other's mail or broadcast to each other's
-workers. The session defaults to `HERDR_PANE_ID`; set `NAKAMA_SESSION` to keep
-the same session when restarting an orchestrator in a new pane.
+workers. The session defaults to the orchestrator's own pane (`HERDR_PANE_ID`,
+or the Herdr app or Rex terminal); set `NAKAMA_SESSION` to keep the same session
+when restarting an orchestrator in a new pane.
+
+### Handing a session over
+
+In the herdr TUI, `nakama session start <name> --about "<one line>"` names the
+current session so another orchestrator can pick it up later. `nakama session ls`
+lists named sessions with their workers, notes and unread mail. From the new
+pane, `nakama takeover <name>` rebinds the session there and repoints its
+workers, and `nakama brief` prints what it needs to get its bearings. Along the
+way, `nakama note "<line>"` appends to the session's handoff notes, and
+`nakama digest` condenses the orchestrator's transcript into a markdown file
+that an agent of another kind can read. `nakama session rm <name> --yes` removes
+a finished session; it never removes worktrees.
 
 ## Which agents work today
 
 The orchestration is agent-agnostic; the launch step isn't yet. nakama can
 start **pi** and **Claude Code** workers out of the box, because those are the
-two CLIs it has launch flags and herdr integrations for (`kind: pi|claude` in a
-role). Supporting another CLI is a small, local change: teach `agent_args` in
-`bin/nakama` how to start it, and make sure herdr can detect its state. Roles
+two CLIs it has launch flags for and whose state each terminal can read (`kind: pi|claude`
+in a role). Supporting another CLI is a small, local change: teach `agent_args` in
+`bin/nakama` how to start it, and make sure your terminal can detect its state. Roles
 choose the CLI and model per task, so mixing them is normal.
 
 ## Herdr app terminals (hc)
@@ -69,9 +83,11 @@ wins over `HC_TERMINAL_ID`, which wins over `REX_BLOCK`.
 
 ## Requirements
 
-herdr ≥ 0.9.3 (with `herdr integration install` for each agent CLI you use),
-worktrunk (`wt`), git ≥ 2.31, python3 ≥ 3.10, and at least one supported agent
-CLI.
+One terminal: herdr ≥ 0.9.3 (with `herdr integration install` for each agent CLI
+you use), the Herdr app with herdr-core `hc` ≥ 0.1.19, or Rex ≥ 1.0.0. The Herdr app
+and Rex read agent state themselves and need no integration. Plus worktrunk (`wt`),
+git ≥ 2.31, python3 ≥ 3.10, and at least one supported agent CLI. `nakama doctor`
+checks the set for the terminal it runs in.
 
 ## Install
 
@@ -80,9 +96,14 @@ With Homebrew. The formula lives in this repo, so the tap needs the explicit URL
 ```bash
 brew tap anuress/nakama https://github.com/anuress/nakama
 brew install nakama
+brew install herdr     # one terminal: herdr, or --cask herdr-app, or --cask rex-app
 $(brew --prefix nakama)/libexec/install.sh --skills-only   # link skills into your agents
 brew upgrade nakama                                         # later; skill links follow
 ```
+
+nakama no longer pulls in herdr as a Homebrew dependency. If an earlier install
+brought herdr in and you want to keep it, run `brew tab --installed-on-request herdr`
+so `brew autoremove` leaves it alone.
 
 Or from a clone:
 
@@ -113,15 +134,19 @@ nakama wait b1-fix-login             # repeat while it says running
 nakama teardown b1-fix-login
 ```
 
+`nakama list` and `nakama sweep` show open and orphaned workers, `nakama extend`
+adds budget, and `nakama inbox` reads mail. `nakama <command> --help` covers
+each one; `skills/nakama/SKILL.md` has the full table.
+
 For tasks too large for one session but touching the same files, define ordered `## Steps` in `task.md` and commit each checked step with a `Nakama-Step: <k>/<N>` trailer. To pause, `nakama pause <name>|--all` asks builders to leave changes uncommitted and write `## Resume`, then closes their tabs (`--all` also stops the read-only reviewers in that session); `nakama resume <name>` continues from the retained worktree and keeps the budget already spent.
 
 ## One Herdr app space per ticket
 
-`nakama space MBAN-1234` focuses the Herdr app space named for that ticket, or opens it on the
+`nakama space PROJ-1234` focuses the Herdr app space named for that ticket, or opens it on the
 ticket's own branch with an orchestrator agent in that worktree; the workers you launch from that
 orchestrator land as tabs in the same space. A re-run focuses the space instead of creating a
 second one. A branch holding the key as a whole word is reused; with none, `--slug cart` names a
-new `feature/MBAN-1234-cart` (`--base` starts it from a ref, by default `$NAKAMA_BASE` when set,
+new `feature/PROJ-1234-cart` (`--base` starts it from a ref, by default `$NAKAMA_BASE` when set,
 else wt's own default). `--branch` picks one branch by hand (several matches otherwise exit 2), and
 `--kind`/`--model` choose the orchestrator's CLI (default `claude`). It needs the Herdr app
 (`HC_TERMINAL_ID`), not the herdr TUI.
@@ -177,5 +202,8 @@ no herdr session is needed.
 ## Releasing
 
 Bump `VERSION` in `bin/nakama`, commit, `git tag -a vX.Y.Z -m "nakama X.Y.Z"`, and
-push both. Then set `tag:` and `revision:` in `Formula/nakama.rb`
-(`git rev-parse vX.Y.Z^{commit}` prints the revision) and push that commit too.
+push both. Then point `url` in `Formula/nakama.rb` at the new tag's tarball
+(`https://github.com/anuress/nakama/archive/refs/tags/vX.Y.Z.tar.gz`), set
+`sha256` to `curl -sL <url> | shasum -a 256`, and push that commit too. GitHub can
+serve a different tarball for a minute after the tag push, so hash it twice, a
+little apart, and pin only a hash both downloads agree on.

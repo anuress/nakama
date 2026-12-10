@@ -613,7 +613,7 @@ class NakamaTest(unittest.TestCase):
 
     def test_launch_help_explains_options(self):
         text = self.help_text("launch")
-        for phrase in ("roles/<role>.md", "own herdr tab", "builder's worktree", "current checkout", "minutes"):
+        for phrase in ("roles/<role>.md", "own terminal tab", "builder's worktree", "current checkout", "minutes"):
             self.assertIn(phrase, text)
 
     def test_name_rule_valid_and_capped(self):

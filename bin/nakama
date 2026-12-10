@@ -2567,7 +2567,7 @@ def cmd_doctor(a):
     else:
         version = herdr_version()
         check("herdr >= 0.9.3", version and version >= MIN_HERDR, "install or upgrade herdr: https://herdr.dev")
-    check("inside herdr", backend() is not None, "run nakama from a herdr pane, a Herdr app terminal or a Rex block",
+    check("inside a supported terminal", backend() is not None, "run nakama from a herdr pane, a Herdr app terminal or a Rex block",
           "warn")
     for tool in ("wt", "git"):
         check(f"{tool} on PATH", shutil.which(tool), f"install {tool}")
@@ -2618,7 +2618,7 @@ def cmd_init(a):
 def main():
     p = argparse.ArgumentParser(
         prog="nakama",
-        description="Run pi / Claude Code workers in herdr tabs, each in its own worktrunk worktree. "
+        description="Run pi / Claude Code workers in herdr, Herdr app or Rex tabs, each in its own worktrunk worktree. "
                     "Every command prints one JSON object.",
         epilog="typical loop:\n"
                "  nakama launch builder fix-login        # → b1-fix-login\n"
@@ -2631,7 +2631,7 @@ def main():
     p.add_argument("--version", action="version", version=f"nakama {VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True, metavar="<command>")
 
-    s = sub.add_parser("launch", help="start a worker in its own herdr tab (and worktree)",
+    s = sub.add_parser("launch", help="start a worker in its own terminal tab (and worktree)",
                        description="Start a worker. Defaults come from roles/<role>.md "
                                    "(~/.config/nakama/roles/ overrides the bundled roles); flags override them.")
     s.add_argument("role", help="role name, e.g. builder, reviewer, researcher (see 'nakama roles')")
@@ -2642,7 +2642,7 @@ def main():
     s.add_argument("--base", default="HEAD", help="git ref the new worktree branches from (default: HEAD)")
     s.add_argument("--budget", type=int, metavar="MIN", help="time budget in minutes (default: the role's budget)")
     s.add_argument("--layout", choices=["tab", "split"], default="tab",
-                   help="tab: the agent's own herdr tab (default); split: a pane beside yours")
+                   help="tab: the agent's own terminal tab (default); split: a pane beside yours")
     s.add_argument("--direction", choices=["right", "down"], default="right", help="split direction for --layout split")
     where = s.add_mutually_exclusive_group()
     where.add_argument("--join", metavar="AGENT", help="work in that agent's worktree, e.g. a reviewer in the builder's worktree")
@@ -2652,7 +2652,7 @@ def main():
                        description="Open (or focus) one Herdr app space per ticket, with an orchestrator agent in that "
                                    "ticket's own worktree; workers launched from it land as tabs in the same space. "
                                    "Needs the Herdr app (HC_TERMINAL_ID), not the herdr TUI.")
-    s.add_argument("key", help="ticket key, e.g. MBAN-1234 (task or epic: nakama never looks it up)")
+    s.add_argument("key", help="ticket key, e.g. PROJ-1234 (task or epic: nakama never looks it up)")
     s.add_argument("--slug", help="branch suffix: creates feature/<KEY>-<slug> when no branch contains the key")
     s.add_argument("--base", help="git ref a new branch starts from (default: $NAKAMA_BASE, else wt's own default)")
     s.add_argument("--branch", help="an existing branch for this key (local or remote); resolves several matches")
@@ -2748,7 +2748,7 @@ def main():
                    help="cap the digest at B bytes, dropping oldest messages first (default: 204800)")
     s.add_argument("--stdout", action="store_true",
                    help="print the digest text instead of writing digest.md")
-    s = sub.add_parser("list", help="list open workers and their herdr state")
+    s = sub.add_parser("list", help="list open workers and their terminal state")
     s.add_argument("--all", action="store_true", help="include workers from every session")
     s = sub.add_parser("sweep", help="list this session's open workers, orphaned workers and agent/* worktrees")
     s.add_argument("--all", action="store_true", help="include open worker records from every session")

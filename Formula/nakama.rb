@@ -1,12 +1,11 @@
 class Nakama < Formula
-  desc "Run a crew of coding agents in herdr panes, one git worktree each"
+  desc "Run a crew of coding agents in herdr or Rex tabs, one git worktree each"
   homepage "https://github.com/anuress/nakama"
   url "https://github.com/anuress/nakama/archive/refs/tags/v0.1.12.tar.gz"
   sha256 "19eb24d6863163f97b9e264fef3b49d1ec2d1187cea013f54e990d261ae31a62"
   license "MIT"
   head "https://github.com/anuress/nakama.git", branch: "master"
 
-  depends_on "herdr"
   depends_on "worktrunk"
 
   def install
@@ -17,10 +16,15 @@ class Nakama < Formula
 
   def caveats
     <<~EOS
+      nakama needs one terminal it can drive:
+        brew install herdr                 # herdr TUI
+        brew install --cask herdr-app      # Herdr app
+        brew install --cask rex-app        # Rex
+
       Link the skills into your agents (pi, Claude Code):
         #{opt_libexec}/install.sh --skills-only
 
-      Each agent CLI also needs herdr's integration:
+      On the herdr TUI, each agent CLI also needs herdr's integration:
         herdr integration install pi
         herdr integration install claude
 
