@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -1469,6 +1470,15 @@ def cmd_pause(a):
     pending = []
     unreachable = []
     stopped = False
+    # Ctrl-C stops the wait but must still classify: a flag, because a KeyboardInterrupt can land
+    # outside any try (CI saw one escape at `while pending:`). Covers the sends too, which may be slow.
+    interrupted = False
+
+    def on_sigint(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+
+    previous_sigint = signal.signal(signal.SIGINT, on_sigint)
     for rec in selected:
         if rec["mode"] == "read":
             # A read worker holds no uncommitted work: --all stops it instead of pausing it.
@@ -1508,23 +1518,23 @@ def cmd_pause(a):
     had_recipients = bool(pending or unreachable or stopped)
     deadline = time.time() + a.timeout
     noted = {}
-    interrupted = False
-    try:
-        while pending:
-            for rec, sent_at in pending:
-                result = agent_dir(rec) / "result.md"
-                if (result.is_file() and result.stat().st_mtime > sent_at
-                        and agent_status(rec["name"]) in ("idle", "done", None)):
-                    _, result_status, _ = parse_result_status(result.read_text())
-                    noted[rec["name"]] = result_status
-            pending = [(rec, sent_at) for rec, sent_at in pending if rec["name"] not in noted]
-            remaining = deadline - time.time()
-            if not pending or remaining <= 0:
-                break
-            time.sleep(min(max(POLL_SEC, 0.01), remaining))
-    except KeyboardInterrupt:
-        # Stop waiting, but finish the job: noted workers park, the rest are forced as on a timeout.
-        interrupted = True
+    # Stop waiting on Ctrl-C, but finish the job: noted workers park, the rest are forced as on a timeout.
+    while pending and not interrupted:
+        for rec, sent_at in pending:
+            result = agent_dir(rec) / "result.md"
+            if (result.is_file() and result.stat().st_mtime > sent_at
+                    and agent_status(rec["name"]) in ("idle", "done", None)):
+                _, result_status, _ = parse_result_status(result.read_text())
+                noted[rec["name"]] = result_status
+        pending = [(rec, sent_at) for rec, sent_at in pending if rec["name"] not in noted]
+        remaining = deadline - time.time()
+        if not pending or remaining <= 0:
+            break
+        # Sleep in slices: with a handler installed, sleep resumes after Ctrl-C instead of returning.
+        wake = time.time() + min(max(POLL_SEC, 0.01), remaining)
+        while not interrupted and time.time() < wake:
+            time.sleep(max(0, min(0.1, wake - time.time())))
+    signal.signal(signal.SIGINT, previous_sigint)
 
     for rec in selected:
         if rec["name"] in results:

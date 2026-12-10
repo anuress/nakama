@@ -1776,6 +1776,36 @@ print(json.dumps({"result": {"agent": {"agent_status": "idle"}}}))
         rec = self.record(out["name"])
         self.assertTrue(rec["closed"] and rec["paused"])
 
+    def interrupt_pause(self, delay, env=None):
+        out = self.launch()
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        self.set_state(status="working")
+        proc = subprocess.Popen(
+            [sys.executable, str(NAKAMA), "pause", out["name"], "--timeout", "30"],
+            env=env or self.env, cwd=self.root, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        pause_file = Path(out["dir"], "pause.md")
+        deadline = time.monotonic() + 15
+        while not pause_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(pause_file.exists())
+        time.sleep(delay)
+        sent = time.monotonic()
+        proc.send_signal(signal.SIGINT)
+        stdout, stderr = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 0, stderr)
+        result = json.loads(stdout)
+        self.assertEqual((result["status"], result["interrupted"]), ("paused_forced", True))
+        return time.monotonic() - sent
+
+    def test_pause_ctrl_c_while_sending_the_note_still_classifies(self):
+        # CI once saw a KeyboardInterrupt escape when Ctrl-C landed right as the pause note went out.
+        self.interrupt_pause(0)
+
+    def test_pause_ctrl_c_during_a_long_poll_returns_promptly(self):
+        elapsed = self.interrupt_pause(0.5, env={**self.env, "NAKAMA_POLL_SEC": "5"})
+        self.assertLess(elapsed, 3)
+
     def test_resume_after_pause_clears_paused_flags(self):
         out = self.launch()
         self.task(out)
