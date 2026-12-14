@@ -260,6 +260,7 @@ class NakamaTest(unittest.TestCase):
             "NAKAMA_STATE_DIR": str(self.root / "records"),
             "NAKAMA_ROLES_DIR": str(self.root / "roles"),
             "NAKAMA_USER_ROLES_DIR": str(self.root / "userroles"),
+            "NAKAMA_HOOKS_DIR": str(self.root / "hooks"),
             "GIT_CONFIG_GLOBAL": os.devnull,  # no global ignores, hooks or signing leak into test repos
             "NAKAMA_GRACE_SEC": "0",
             "NAKAMA_POLL_SEC": "0",
@@ -1045,6 +1046,107 @@ class NakamaTest(unittest.TestCase):
         self.set_state(status="idle", write_on_prompt={"path": self.result(out), "text": text})
         self.nakama("prompt", out["name"], "task.md")
         return self.nakama("wait", out["name"], "--timeout", "5")[1]
+
+    def hook(self, name, body):
+        hooks = self.root / "hooks"
+        hooks.mkdir(exist_ok=True)
+        path = hooks / name
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+
+    def prompt_calls(self):
+        return [c for c in self.calls() if c[1:3] == ["agent", "prompt"]]
+
+    def test_pre_prompt_hook_exit_1_refuses_without_spending_a_round(self):
+        out = self.launch()
+        self.task(out, "fix-1.md")
+        self.hook("pre-prompt", "echo 'missing Class line'\nexit 1\n")
+        rc, res = self.nakama("prompt", out["name"], "fix-1.md")
+        self.assertEqual(res["status"], "hook_refused")
+        self.assertEqual(res["hook"], "pre-prompt")
+        self.assertIn("missing Class line", res["hook_output"])
+        self.assertEqual(self.prompt_calls(), [])
+        self.assertEqual(self.record(out["name"])["rounds"], 0)
+
+    def test_pre_prompt_hook_skip_hooks_sends_and_records_reason(self):
+        out = self.launch()
+        self.task(out, "fix-1.md")
+        self.hook("pre-prompt", "exit 1\n")
+        rc, res = self.nakama("prompt", out["name"], "fix-1.md", "--skip-hooks", "reason")
+        self.assertEqual(res["status"], "prompted")
+        self.assertEqual(res["hook_skipped"], "reason")
+        self.assertEqual(self.record(out["name"])["hook_skipped"], "reason")
+        self.assertEqual(len(self.prompt_calls()), 1)
+
+    def test_pre_prompt_hook_exit_0_runs_in_worktree_with_env(self):
+        out = self.launch()
+        self.task(out, "fix-1.md")
+        seen = self.root / "seen.txt"
+        self.hook("pre-prompt", f'echo "$NAKAMA_HOOK $NAKAMA_HOOK_FILE $NAKAMA_HOOK_ROLE $NAKAMA_HOOK_ANSWER '
+                                f'$NAKAMA_HOOK_WORKTREE $NAKAMA_HOOK_AGENT $(pwd)" > {seen}\n')
+        rc, res = self.nakama("prompt", out["name"], "fix-1.md")
+        self.assertEqual(res["status"], "prompted")
+        self.assertNotIn("warnings", res)
+        hook, file_path, role, answer, worktree, agent, cwd = seen.read_text().split()
+        self.assertEqual((hook, role, answer, agent), ("pre-prompt", "builder", "0", out["name"]))
+        self.assertTrue(file_path.endswith("fix-1.md"))
+        self.assertEqual(os.path.realpath(cwd), os.path.realpath(worktree))
+
+    def test_pre_prompt_hook_sees_answer_flag(self):
+        out = self.launch()
+        self.task(out, "fix-1.md")
+        seen = self.root / "seen.txt"
+        self.hook("pre-prompt", f'echo "$NAKAMA_HOOK_ANSWER" > {seen}\n')
+        self.nakama("prompt", out["name"], "fix-1.md", "--answer")
+        self.assertEqual(seen.read_text().strip(), "1")
+
+    def test_pre_prompt_hook_other_exit_is_a_non_blocking_hook_error(self):
+        out = self.launch()
+        self.task(out, "fix-1.md")
+        self.hook("pre-prompt", "echo boom\nexit 2\n")
+        rc, res = self.nakama("prompt", out["name"], "fix-1.md")
+        self.assertEqual(res["status"], "prompted")
+        self.assertIn("hook_error", res["warnings"])
+        self.assertIn("boom", res["hook_output"])
+
+    def test_prompt_without_hooks_dir_is_unchanged(self):
+        out = self.launch()
+        self.task(out, "fix-1.md")
+        rc, res = self.nakama("prompt", out["name"], "fix-1.md")
+        self.assertEqual(res, {"name": out["name"], "status": "prompted", "file": res["file"], "rounds": 1})
+
+    def settled_with_hook(self, body, *wait_args):
+        out = self.launch()
+        self.task(out)
+        self.set_state(status="idle", write_on_prompt={
+            "path": self.result(out), "text": "Status: succeeded\nNext: review\n"})
+        self.nakama("prompt", out["name"], "task.md")
+        self.hook("post-settle", body)
+        return out, self.nakama("wait", out["name"], "--timeout", "5", *wait_args)[1]
+
+    def test_post_settle_hook_exit_1_returns_gaps_once_per_result_version(self):
+        runs = self.root / "runs.txt"
+        out, res = self.settled_with_hook(
+            f'echo run >> {runs}\necho "$NAKAMA_HOOK_STATUS $NAKAMA_HOOK_NEXT"\necho gaps found\nexit 1\n')
+        self.assertEqual(res["status"], "gaps")
+        self.assertEqual(res["result_status"], "succeeded")
+        self.assertEqual(res["hook"], "post-settle")
+        self.assertIn("gaps found", res["hook_output"])
+        self.assertIn("succeeded review", res["hook_output"])
+        again = self.nakama("wait", out["name"], "--timeout", "5")[1]
+        self.assertEqual(again["status"], "gaps")
+        self.assertIn("gaps found", again["hook_output"])
+        self.assertEqual(runs.read_text().split(), ["run"])
+
+    def test_post_settle_hook_exit_0_keeps_status(self):
+        out, res = self.settled_with_hook("exit 0\n")
+        self.assertEqual(res["status"], "succeeded")
+        self.assertNotIn("hook_output", res)
+
+    def test_wait_skip_hooks_bypasses_post_settle(self):
+        out, res = self.settled_with_hook("exit 1\n", "--skip-hooks", "r")
+        self.assertEqual(res["status"], "succeeded")
+        self.assertEqual(res["hook_skipped"], "r")
 
     def test_launch_records_current_branch_as_base_when_base_is_head(self):
         self.wgit(self.root, "init", "-q", "-b", "main")

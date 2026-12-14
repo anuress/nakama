@@ -31,6 +31,9 @@ PAUSE_SEC = 300
 # User roles override bundled roles with the same name.
 USER_ROLES_DIR = Path(os.environ.get("NAKAMA_USER_ROLES_DIR", str(HOME / ".config/nakama/roles")))
 BUNDLED_ROLES_DIR = Path(os.environ.get("NAKAMA_ROLES_DIR", str(REPO_DIR / "roles")))
+HOOKS_DIR = Path(os.environ.get("NAKAMA_HOOKS_DIR", str(HOME / ".config/nakama/hooks")))
+HOOK_TIMEOUT_SEC = 60
+HOOK_OUTPUT_MAX = 4000
 MIN_HERDR = (0, 9, 3)
 MIN_HC = (0, 1, 19)
 MIN_REX = (1, 0, 0)
@@ -658,6 +661,26 @@ def parse_result_status(text):
     return status_value, status_match.group(1) if status_match else None, status_line is not None
 
 
+def run_hook(hook, rec, file_path, **extra_env):
+    """Run the optional HOOKS_DIR/<hook> in the worker's worktree: None without one, else (exit code, output tail).
+    Exit 0 passes, 1 reports gaps; anything else, a timeout or a crash is a hook error (reported as 3)."""
+    script = HOOKS_DIR / hook
+    if not script.is_file() or not os.access(script, os.X_OK):
+        return None
+    env = {**os.environ, "NAKAMA_HOOK": hook, "NAKAMA_HOOK_AGENT": rec["name"], "NAKAMA_HOOK_ROLE": rec["role"],
+           "NAKAMA_HOOK_MODE": rec["mode"], "NAKAMA_HOOK_WORKTREE": rec["worktree"],
+           "NAKAMA_HOOK_DIR": str(agent_dir(rec)), "NAKAMA_HOOK_BASE": rec.get("base") or "",
+           "NAKAMA_HOOK_FILE": str(file_path), **extra_env}
+    try:
+        p = subprocess.run([str(script)], cwd=rec["worktree"], env=env, capture_output=True, text=True,
+                           timeout=HOOK_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired:
+        return 3, f"hook timed out after {HOOK_TIMEOUT_SEC}s"
+    except OSError as e:
+        return 3, f"hook failed to run: {e}"
+    return p.returncode, (p.stdout + p.stderr).strip()[-HOOK_OUTPUT_MAX:]
+
+
 def fresh_result(rec):
     result = agent_dir(rec) / "result.md"
     if not rec.get("prompted_at") or not result.is_file() or result.stat().st_mtime <= rec["prompted_at"]:
@@ -1234,6 +1257,15 @@ def cmd_prompt(a):
         emit({"error": f"{task} does not exist"}, 2)
     if agent_status(rec["name"]) == "working":
         emit({"name": rec["name"], "status": "busy", "rounds": rec["rounds"]})
+    hook_extra = {}
+    if a.skip_hooks is not None:
+        hook_extra["hook_skipped"] = a.skip_hooks
+    elif outcome := run_hook("pre-prompt", rec, task, NAKAMA_HOOK_ANSWER="1" if a.answer else "0"):
+        code, output = outcome
+        if code == 1:
+            emit({"name": rec["name"], "status": "hook_refused", "hook": "pre-prompt", "hook_output": output})
+        if code != 0:
+            hook_extra.update(warnings=["hook_error"], hook_output=output)
     if task.name.startswith("fix-") and not a.answer:
         if rec["rounds"] >= MAX_ROUNDS:
             emit({"name": rec["name"], "status": "round_limit", "rounds": rec["rounds"]})
@@ -1253,8 +1285,23 @@ def cmd_prompt(a):
     }
     if task.name.startswith("fix-") and not a.answer:
         changes["rounds"] = rec["rounds"]
+    if "hook_skipped" in hook_extra:
+        changes["hook_skipped"] = hook_extra["hook_skipped"]
     patch_record(rec["name"], **changes)
-    emit({"name": rec["name"], "status": "prompted", "file": str(rel), "rounds": rec["rounds"]})
+    emit({"name": rec["name"], "status": "prompted", "file": str(rel), "rounds": rec["rounds"], **hook_extra})
+
+
+def settle_hook(rec, status, next_hop):
+    """post-settle runs once per result.md version: the outcome is kept in the record under its mtime."""
+    result = agent_dir(rec) / "result.md"
+    mtime = result.stat().st_mtime
+    stored = rec.get("hook_outcome")
+    if rec.get("hook_checked_mtime") == mtime and stored:
+        return stored["code"], stored["output"]
+    outcome = run_hook("post-settle", rec, result, NAKAMA_HOOK_STATUS=status, NAKAMA_HOOK_NEXT=next_hop or "")
+    if outcome:
+        patch_record(rec["name"], hook_checked_mtime=mtime, hook_outcome={"code": outcome[0], "output": outcome[1]})
+    return outcome
 
 
 def cmd_wait(a):
@@ -1304,6 +1351,15 @@ def cmd_wait(a):
                 if (info["reported"] and info["done"] is not None
                         and int(info["reported"].split("/", 1)[0]) != info["done"]):
                     extra.setdefault("warnings", []).append("steps_mismatch")
+            if a.skip_hooks is not None:
+                extra["hook_skipped"] = a.skip_hooks
+            elif outcome := settle_hook(rec, status, next_hop):
+                code, output = outcome
+                if code == 1:
+                    done("gaps", result_status=status, hook="post-settle", hook_output=output, **extra)
+                if code != 0:
+                    extra.setdefault("warnings", []).append("hook_error")
+                    extra["hook_output"] = output
             done(status, **extra)
         # Unread mail makes every wait return at once: read it with nakama inbox.
         if mail := unread(me):
@@ -2678,12 +2734,14 @@ def main():
     s.add_argument("name", help="agent name")
     s.add_argument("file", help="task.md, or fix-N.md for a fix round (max 2)")
     s.add_argument("--answer", action="store_true", help="answer to needs_input; does not count as a round")
+    s.add_argument("--skip-hooks", metavar="REASON", help="skip the pre-prompt hook; the reason is reported and saved")
 
     s = sub.add_parser("wait", help="wait for a worker's result",
                        description="Return succeeded/partial/failed/needs_input/malformed (with a Status hint)/blocked/stalled/over_budget/message, "
                                    "or running when --timeout passes (call it again).")
     s.add_argument("name", help="agent name")
     s.add_argument("--timeout", type=float, default=280, metavar="SEC", help="seconds before returning running (default: 280)")
+    s.add_argument("--skip-hooks", metavar="REASON", help="skip the post-settle hook; the reason is reported")
 
     s = sub.add_parser("send", help="message an agent, the orchestrator, or all live workers",
                        description="Drop a message file in the recipient's inbox. The orchestrator can use '@all' "

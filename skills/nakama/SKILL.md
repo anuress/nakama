@@ -36,6 +36,7 @@ You are a reviewer: ...
 | `nakama prompt <name> task.md` | sends `Read .agent/<name>/task.md and do it. Write result.md with Status exactly one of succeeded, partial, failed, needs_input.` Returns `busy` (nothing sent) while the agent is still working: `nakama wait` first |
 | `nakama prompt <name> fix-N.md` | a fix round (max 2; returns `round_limit` after that) |
 | `nakama prompt <name> fix-N.md --answer` | an answer to needs_input; not a round |
+| `nakama prompt\|wait <name> ... --skip-hooks "<reason>"` | skip the optional hooks (see Hooks) for this call; the reason is reported as `hook_skipped` |
 | `nakama wait <name>` | returns on the first event (settled, mail, blocked, stalled, over budget, gone) or after `--timeout` (default ~5 min) with `running`; then call it again. For tasks with `## Steps`, includes `steps` and may warn `steps_mismatch` when reported `Steps:` differs from the git trailer count. Orchestrators: run it in the background with `--timeout 1800` if your harness supports background commands; otherwise in the foreground with the default timeout |
 | `nakama send <to> <kind> <file>` | message the orchestrator (or, with `peers: true`, a peer); orchestrator may use `@all` to broadcast to live workers in its session. Optional `--id KEY` makes retries idempotent. kind: done, ask, answer, info, blocker. The body lives in `<file>`. To a live worker it also pushes a pointer into its pane, even mid-task (`pushed: true`): use it for requirement changes, since `prompt` returns `busy`. A `done`, `ask` or `blocker` to the orchestrator pokes the orchestrator's pane (`nakama inbox` pointer), so a finished worker reaches you outside `wait`; if a dialog is open the poke is refused and the mail stays in the inbox. `wait` drops the `done` mail of the agent it reports, since result.md is the report |
 | `nakama inbox [name]` | print and clear unread messages (`--peek` keeps them). Orchestrator mail is session-scoped. Default: yourself |
@@ -56,11 +57,22 @@ Write task files with your normal file tools into the returned `dir` before prom
 | over_budget | read `screen`: progressing → `nakama extend`; looping or stuck → `nakama teardown`, treat as failed |
 | stalled | read `screen`: progressing means the worker is just thinking → wait again or `nakama extend`; looping/stuck → `nakama teardown` |
 | message | a worker sent mail: run `nakama inbox`, act (answer an `ask` with `nakama send <name> answer <file>`), then `nakama wait` again. Unread mail makes every wait return at once |
+| gaps | the post-settle hook found gaps in a settled result (`result_status` is its Status): read `hook_output`, send them as a fix or answer, or pass `--skip-hooks "<reason>"` |
+| hook_refused | (from `prompt`, nothing sent, no round spent) the pre-prompt hook refused the file: read `hook_output`, fix the file, or pass `--skip-hooks "<reason>"` |
 | running | call `nakama wait` again |
 
 A `warnings` field is advisory: the orchestrator decides what to do. A read-mode result also carries `reviewed_head` (HEAD when it was prompted), fixed at its first settled result; before merging, compare it with the branch HEAD.
 
 The one exception: if `launch` returns `blocked` and its `screen` is Claude's "trust this folder" dialog for the worktree nakama just created, send `herdr agent send-keys <name> down enter` (Herdr app: `hc keys <name> down enter`; Rex: `rex send-key -b <pane> down enter`, the `pane` launch returned; the dialog's default is "No, exit"; `down` selects "Yes, proceed"). Worktrees of a repo Claude already trusts never show it.
+
+## Hooks
+Optional executables in `~/.config/nakama/hooks/` (`NAKAMA_HOOKS_DIR`); none present = no change. Each runs in the worker's worktree with a 60 s timeout.
+- `pre-prompt`: before `prompt` sends anything or spends a round.
+- `post-settle`: when `wait` is about to report a fresh settled result; runs once per result.md version, the outcome is reused until the file changes.
+
+Env: `NAKAMA_HOOK` (hook name), `NAKAMA_HOOK_AGENT`, `NAKAMA_HOOK_ROLE`, `NAKAMA_HOOK_MODE`, `NAKAMA_HOOK_WORKTREE`, `NAKAMA_HOOK_DIR`, `NAKAMA_HOOK_BASE`, `NAKAMA_HOOK_FILE` (the file prompted, or result.md). `pre-prompt` adds `NAKAMA_HOOK_ANSWER` (1 with `--answer`); `post-settle` adds `NAKAMA_HOOK_STATUS` and `NAKAMA_HOOK_NEXT`.
+
+Exit 0 = pass, 1 = gaps (blocking: `hook_refused` / `gaps`, output in `hook_output`), anything else, a timeout or a crash = hook error (non-blocking: `warnings` gets `hook_error`, plus `hook_output`).
 
 ## task.md format
 Optionally place `## Steps` between `## Instructions` and `## Acceptance`; each numbered item uses `<n>. <what> — check: <command>`.
