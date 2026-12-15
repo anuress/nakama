@@ -497,6 +497,24 @@ class NakamaTest(unittest.TestCase):
         _, box = self.nakama("inbox", "--peek")
         self.assertEqual([(m["from"], m["kind"]) for m in box["messages"]], [(other["name"], "done")])
 
+    def test_wait_keeps_unparseable_mail_file_and_returns_message(self):
+        out = self.launch()
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        self.set_state(status="working")
+        box = self.orch_box()
+        box.mkdir(parents=True, exist_ok=True)
+        notes = box / "notes.md"
+        notes.write_text("stray note")
+        bad_ns = box / "notanumber.b1.done.md"
+        bad_ns.write_text("bad ns")
+        rc, res = self.nakama("wait", out["name"], "--timeout", "0")
+        self.assertEqual(rc, 0)
+        self.assertEqual(res["status"], "message", res)
+        self.assertEqual(set(res["messages"]), {str(notes), str(bad_ns)})
+        self.assertTrue(notes.is_file())
+        self.assertTrue(bad_ns.is_file())
+
     def test_send_same_id_delivers_once(self):
         out = self.launch()
         worker = {**self.env, "NAKAMA_AGENT": out["name"]}
