@@ -446,6 +446,57 @@ class NakamaTest(unittest.TestCase):
         self.assertEqual(res.get("status"), "succeeded", res)
         self.assertEqual(self.nakama("inbox", "--peek")[1]["messages"], [])
 
+    def test_wait_drops_pre_prompt_done_mail_from_waited_worker(self):
+        out = self.launch()
+        worker = {**self.env, "NAKAMA_AGENT": out["name"]}
+        self.nakama("send", "orchestrator", "done", self.msg("round 1"), env=worker)
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        self.set_state(status="working")
+        rc, res = self.nakama("wait", out["name"], "--timeout", "0")
+        self.assertEqual(rc, 0)
+        self.assertEqual(res["status"], "running", res)
+        self.assertEqual(self.nakama("inbox", "--peek")[1]["messages"], [])
+
+    def test_wait_keeps_post_prompt_done_mail_from_waited_worker(self):
+        out = self.launch()
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        worker = {**self.env, "NAKAMA_AGENT": out["name"]}
+        time.sleep(0.01)
+        self.nakama("send", "orchestrator", "done", self.msg("round 2"), env=worker)
+        self.set_state(status="working")
+        rc, res = self.nakama("wait", out["name"], "--timeout", "0")
+        self.assertEqual(res["status"], "message", res)
+        _, box = self.nakama("inbox", "--peek")
+        self.assertEqual([(m["from"], m["kind"], m["text"]) for m in box["messages"]],
+                         [(out["name"], "done", "round 2")])
+
+    def test_wait_keeps_pre_prompt_ask_mail_from_waited_worker(self):
+        out = self.launch()
+        worker = {**self.env, "NAKAMA_AGENT": out["name"]}
+        self.nakama("send", "orchestrator", "ask", self.msg("pick A or B?"), env=worker)
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        self.set_state(status="working")
+        rc, res = self.nakama("wait", out["name"], "--timeout", "0")
+        self.assertEqual(res["status"], "message", res)
+        _, box = self.nakama("inbox", "--peek")
+        self.assertEqual([(m["from"], m["kind"]) for m in box["messages"]], [(out["name"], "ask")])
+
+    def test_wait_keeps_pre_prompt_done_mail_from_another_worker(self):
+        out = self.launch()
+        other = self.launch()
+        worker = {**self.env, "NAKAMA_AGENT": other["name"]}
+        self.nakama("send", "orchestrator", "done", self.msg("other"), env=worker)
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        self.set_state(status="working")
+        rc, res = self.nakama("wait", out["name"], "--timeout", "0")
+        self.assertEqual(res["status"], "message", res)
+        _, box = self.nakama("inbox", "--peek")
+        self.assertEqual([(m["from"], m["kind"]) for m in box["messages"]], [(other["name"], "done")])
+
     def test_send_same_id_delivers_once(self):
         out = self.launch()
         worker = {**self.env, "NAKAMA_AGENT": out["name"]}

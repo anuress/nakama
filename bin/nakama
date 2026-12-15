@@ -1338,7 +1338,8 @@ def cmd_wait(a):
                 extra["reviewed_head"] = rec["receipt"]["reviewed_head"]
             # The result is the report: a done mail from this agent would only make the next wait return early.
             for f in unread(me):
-                if f.name.split(".")[1:3] == [rec["name"], "done"]:
+                _, sender, kind = mail_parts(f)
+                if sender == rec["name"] and kind == "done":
                     f.unlink()
             if next_hop:
                 extra["next"] = next_hop
@@ -1361,6 +1362,11 @@ def cmd_wait(a):
                     extra.setdefault("warnings", []).append("hook_error")
                     extra["hook_output"] = output
             done(status, **extra)
+        # A done mail from the waited agent sent before its latest prompt belongs to an earlier round.
+        for f in unread(me):
+            ts, sender, kind = mail_parts(f)
+            if sender == rec["name"] and kind == "done" and ts < rec["prompted_at"]:
+                f.unlink()
         # Unread mail makes every wait return at once: read it with nakama inbox.
         if mail := unread(me):
             done("message", messages=[str(f) for f in mail])
@@ -1412,6 +1418,12 @@ def inbox_dir(name, session=None):
 def unread(name):
     box = inbox_dir(name)
     return sorted(box.glob("*.md")) if box and box.is_dir() else []
+
+
+def mail_parts(f):
+    """Mail files are named <ns>.<sender>.<kind>.md: return (seconds, sender, kind)."""
+    ns, sender, kind, _ = f.name.split(".")
+    return int(ns) / 1e9, sender, kind
 
 
 def send_one(sender, recipient, kind, src, message_id, live_status=None):
