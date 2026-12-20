@@ -1224,9 +1224,15 @@ def cmd_resume(a):
         pause_file.rename(pause_file.with_name(f"pause-{int(time.time())}.done.md"))
     if pause_retired or was_paused:
         for mail in unread(rec["name"]):
-            _, sender, kind, _ = mail.name.split(".")
-            if sender == ORCH and kind == "info" and mail.read_text().startswith("Pause now."):
-                mail.rename(mail.with_suffix(".read"))
+            parts = mail_parts(mail)
+            if parts is None:
+                continue
+            _, sender, kind = parts
+            try:
+                if sender == ORCH and kind == "info" and mail.read_text().startswith("Pause now."):
+                    mail.rename(mail.with_suffix(".read"))
+            except FileNotFoundError:
+                continue
 
     message = ("You are being resumed after a restart. Re-read "
                f".agent/{rec['name']}/task.md and every fix-*.md next to it, check `git log` and `git status` "
@@ -1454,7 +1460,14 @@ def send_one(sender, recipient, kind, src, message_id, live_status=None):
            and f.name.split(".")[1] == sender) >= MAX_INBOX:
         return {"to": recipient, "status": "inbox_full", "limit": MAX_INBOX}
     dest = box / f"{time.time_ns()}.{sender}.{kind}.md"
-    dest.write_text(src.read_text())
+    # Atomic: a reader must never see a half-written message, and the temp name is neither mail nor
+    # counted toward the sender's cap.
+    tmp = box / f".tmp-{os.getpid()}-{time.time_ns()}"
+    try:
+        tmp.write_text(src.read_text())
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
     if id_file is not None:
         # A crash before recording the id may duplicate, never lose; overlapping retries can both deliver, so retries assume sequential calls.
         id_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1505,10 +1518,20 @@ def cmd_inbox(a):
     me = a.name or os.environ.get("NAKAMA_AGENT", ORCH)
     messages = []
     for f in unread(me):
-        _, sender, kind, _ = f.name.split(".")
-        messages.append({"from": sender, "kind": kind, "file": str(f), "text": f.read_text()})
+        parts = mail_parts(f)
+        sender, kind = (parts[1], parts[2]) if parts else (None, None)
+        target = f
         if not a.peek:
-            f.rename(f.with_suffix(".read"))
+            target = f.with_suffix(".read")
+            try:
+                f.rename(target)
+            except FileNotFoundError:
+                continue
+        try:
+            text = target.read_text()
+        except FileNotFoundError:
+            continue
+        messages.append({"from": sender, "kind": kind, "file": str(f), "text": text})
     emit({"name": me, "messages": messages})
 
 

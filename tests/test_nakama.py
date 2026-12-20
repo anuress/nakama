@@ -515,6 +515,142 @@ class NakamaTest(unittest.TestCase):
         self.assertTrue(notes.is_file())
         self.assertTrue(bad_ns.is_file())
 
+    def test_send_writes_mail_atomically_and_temp_does_not_count_toward_cap(self):
+        out = self.launch()
+        worker = out["name"]
+        src = Path(self.msg("complete body"))
+        box = self.orch_box()
+        box.mkdir(parents=True, exist_ok=True)
+        loader = importlib.machinery.SourceFileLoader("nakama_mail_atomic", str(NAKAMA))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        nakama = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, self.env):
+            loader.exec_module(nakama)
+            original_write_text = Path.write_text
+            temps = []
+
+            def partial_then_fail(path, data, *args, **kwargs):
+                if path.parent == box:
+                    temps.append(path)
+                    original_write_text(path, data[:4])
+                    raise OSError("disk full")
+                return original_write_text(path, data, *args, **kwargs)
+
+            with mock.patch.object(Path, "write_text", partial_then_fail):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    nakama.send_one(worker, "orchestrator", "info", src, None)
+            self.assertEqual(len(temps), 1)
+            temp = temps[0]
+            self.assertFalse(temp.name.endswith(".md") or temp.name.endswith(".read"))
+            self.assertEqual(list(box.glob("*.md")), [])
+            self.assertFalse(temp.exists())
+            for i in range(19):
+                (box / f"{i}.{worker}.info.read").write_text("already read")
+            original_write_text(temp, "leftover temp")
+            sent = nakama.send_one(worker, "orchestrator", "info", src, None)
+            self.assertEqual(sent["status"], "sent")
+            self.assertEqual(len(list(box.glob("*.md"))), 1)
+
+    def test_inbox_returns_stray_file_as_unparsed_and_marks_it_read(self):
+        out = self.launch()
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        self.set_state(status="working")
+        box = self.orch_box()
+        box.mkdir(parents=True, exist_ok=True)
+        stray = box / "notes.md"
+        stray.write_text("stray note")
+        rc, res = self.nakama("wait", out["name"], "--timeout", "0")
+        self.assertEqual((rc, res["status"]), (0, "message"))
+        rc, peeked = self.nakama("inbox", "--peek")
+        self.assertEqual(rc, 0)
+        self.assertEqual(peeked["messages"],
+                         [{"from": None, "kind": None, "file": str(stray), "text": "stray note"}])
+        self.assertTrue(stray.is_file())
+        rc, inbox = self.nakama("inbox")
+        self.assertEqual(rc, 0)
+        self.assertEqual(inbox["messages"],
+                         [{"from": None, "kind": None, "file": str(stray), "text": "stray note"}])
+        self.assertFalse(stray.exists())
+        self.assertEqual((box / "notes.read").read_text(), "stray note")
+        self.assertNotEqual(self.nakama("wait", out["name"], "--timeout", "0")[1]["status"], "message")
+
+    def test_inbox_skips_a_message_another_reader_took(self):
+        box = self.orch_box()
+        box.mkdir(parents=True, exist_ok=True)
+        loader = importlib.machinery.SourceFileLoader("nakama_mail_race", str(NAKAMA))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        nakama = importlib.util.module_from_spec(spec)
+
+        def call_inbox(peek):
+            captured = {}
+
+            def fake_emit(obj, code=0):
+                captured["obj"] = obj
+                captured["code"] = code
+                raise SystemExit(code)
+
+            with mock.patch.object(nakama, "emit", fake_emit):
+                with self.assertRaises(SystemExit):
+                    nakama.cmd_inbox(SimpleNamespace(name=None, peek=peek))
+            return captured["obj"]
+
+        with mock.patch.dict(os.environ, self.env):
+            loader.exec_module(nakama)
+            for peek in (False, True):
+                for path in box.iterdir():
+                    path.unlink()
+                ns = time.time_ns()
+                first = box / f"{ns}.b1-a.info.md"
+                second = box / f"{ns + 1}.b1-b.ask.md"
+                first.write_text("taken")
+                second.write_text("kept")
+
+                def unread_after_race(name, listed=(first, second)):
+                    # Another reader takes the first file after we listed the inbox.
+                    listed[0].rename(listed[0].with_suffix(".read"))
+                    return list(listed)
+
+                original_read_text = Path.read_text
+                read_paths = []
+
+                def record_read(path, *args, **kwargs):
+                    if path.parent == box:
+                        read_paths.append(str(path))
+                    return original_read_text(path, *args, **kwargs)
+
+                with mock.patch.object(nakama, "unread", unread_after_race):
+                    with mock.patch.object(Path, "read_text", record_read):
+                        result = call_inbox(peek)
+                self.assertEqual(len(result["messages"]), 1)
+                message = result["messages"][0]
+                self.assertEqual((message["from"], message["kind"], message["text"], message["file"]),
+                                 ("b1-b", "ask", "kept", str(second)))
+                if peek:
+                    self.assertTrue(second.is_file())
+                    self.assertIn(str(second), read_paths)
+                else:
+                    self.assertFalse(second.exists())
+                    self.assertTrue(second.with_suffix(".read").is_file())
+                    self.assertNotIn(str(second), read_paths)
+                    self.assertIn(str(second.with_suffix(".read")), read_paths)
+
+    def test_resume_leaves_stray_mail_files_alone(self):
+        out = self.launch()
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        self.set_state(status="working")
+        rc, paused = self.nakama("pause", out["name"], "--timeout", "0")
+        self.assertEqual((rc, paused["status"]), (0, "paused_forced"))
+        stray = Path(out["dir"], "inbox", "notes.md")
+        stray.write_text("stray note")
+        self.set_state(status=None)
+        rc, resumed = self.nakama("resume", out["name"])
+        self.assertEqual((rc, resumed["status"]), (0, "fresh_primed"))
+        self.assertTrue(stray.is_file())
+        self.assertEqual(stray.read_text(), "stray note")
+        self.assertFalse(stray.with_suffix(".read").exists())
+
     def test_send_same_id_delivers_once(self):
         out = self.launch()
         worker = {**self.env, "NAKAMA_AGENT": out["name"]}
