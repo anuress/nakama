@@ -53,7 +53,6 @@ BOX_EDGE = "│"
 CHECK_SEC = 30
 STALL_SEC = 600
 ORCH = "orchestrator"
-PUSH_KINDS = ("done", "ask", "blocker")
 MESSAGE_KINDS = ("done", "ask", "answer", "info", "blocker")
 MAX_INBOX = 20
 SEND_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -1342,11 +1341,6 @@ def cmd_wait(a):
                 if rec["receipt"]["status"] == "tampered":
                     done("tampered", reason="read-only worker changed HEAD, the stash or files outside .agent/")
                 extra["reviewed_head"] = rec["receipt"]["reviewed_head"]
-            # The result is the report: a done mail from this agent would only make the next wait return early.
-            for f in unread(me):
-                parts = mail_parts(f)
-                if parts and parts[1] == rec["name"] and parts[2] == "done":
-                    f.unlink()
             if next_hop:
                 extra["next"] = next_hop
             if hint:
@@ -1368,11 +1362,6 @@ def cmd_wait(a):
                     extra.setdefault("warnings", []).append("hook_error")
                     extra["hook_output"] = output
             done(status, **extra)
-        # A done mail from the waited agent sent before its latest prompt belongs to an earlier round.
-        for f in unread(me):
-            parts = mail_parts(f)
-            if parts and parts[1] == rec["name"] and parts[2] == "done" and parts[0] < rec["prompted_at"]:
-                f.unlink()
         # Unread mail makes every wait return at once: read it with nakama inbox.
         if mail := unread(me):
             done("message", messages=[str(f) for f in mail])
@@ -1448,6 +1437,8 @@ def send_one(sender, recipient, kind, src, message_id, live_status=None):
         role = load(sender)["role"] if record_path(sender).is_file() else None
         if not (role and load_role(role)["peers"]):
             emit({"error": f"agent {sender} may only message {ORCH}: its role needs 'peers: true'"}, 2)
+    if recipient == ORCH and kind == "done":
+        return {"to": recipient, "from": sender, "kind": kind, "status": "ignored", "pushed": False}
     src = Path(src)
     box.mkdir(parents=True, exist_ok=True)
     id_file = box / ".ids" / f"{sender}.{message_id}" if message_id is not None else None
@@ -1473,13 +1464,6 @@ def send_one(sender, recipient, kind, src, message_id, live_status=None):
         id_file.parent.mkdir(parents=True, exist_ok=True)
         id_file.touch()
     pushed = False
-    # The orchestrator is not inside `wait` when a worker finishes: poke its pane. herdr rejects
-    # the prompt (agent_blocked) before sending any key if a dialog is open, so mail then stays in the inbox;
-    # push_refused makes rex do the same.
-    if recipient == ORCH and kind in PUSH_KINDS and record_path(sender).is_file() and load(sender).get("orch_pane"):
-        text = f"Message from {sender} ({kind}): run `nakama inbox` and act on it."
-        orch_pane = load(sender)["orch_pane"]
-        pushed = not push_refused(orch_pane) and send_text(orch_pane, text, check=False).returncode == 0
     # herdr hands a prompt to a working agent too (probed on pi): the pointer reaches it mid-task.
     if recipient != ORCH and (agent_status(recipient) if live_status is None else live_status) is not None:
         rel = dest.relative_to(load(recipient)["worktree"])
@@ -2787,9 +2771,11 @@ def main():
     s = sub.add_parser("send", help="message an agent, the orchestrator, or all live workers",
                        description="Drop a message file in the recipient's inbox. The orchestrator can use '@all' "
                                    "to reach every live worker in its session. Optional --id KEY makes retries idempotent for "
-                                   "that sender and recipient. The orchestrator's nakama wait returns 'message'; "
-                                   "a worker reads it with nakama inbox. Workers may only message the orchestrator "
-                                   "unless their role has 'peers: true'.")
+                                   "that sender and recipient. Mail to the orchestrator is stored only: nakama never types "
+                                   "into the orchestrator's pane, and its nakama wait returns 'message'; 'done' to the "
+                                   "orchestrator is ignored (result.md is the report). A worker reads mail with nakama inbox. "
+                                   "To a live worker nakama also pushes a pointer into its pane. Workers may only message "
+                                   "the orchestrator unless their role has 'peers: true'.")
     s.add_argument("to", help=f"agent name, '{ORCH}', or '@all' (orchestrator only)")
     s.add_argument("kind", choices=MESSAGE_KINDS, help="done: finished; ask: need a judgement; answer; info; blocker")
     s.add_argument("file", help="markdown file holding the message")
@@ -2840,7 +2826,7 @@ def main():
     sr.add_argument("--yes", action="store_true",
                     help="remove it; without this, only preview")
     s = sub.add_parser("takeover", help="adopt a named session in this pane: rebind it, repoint "
-                                        "its workers' pokes, print the resume command")
+                                        "its workers, print the resume command")
     s.add_argument("name", help="session name: letters, numbers, underscores or hyphens")
     s = sub.add_parser("brief", help="read-only bearings for adopting this session: orchestrator, "
                                      "transcript, notes, workers, unread mail")
