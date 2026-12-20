@@ -1310,97 +1310,159 @@ def settle_hook(rec, status, next_hop):
 
 
 def cmd_wait(a):
-    rec = load(a.name)
-    if not rec.get("prompted_at"):
-        emit({"error": f"{rec['name']} was never prompted"}, 2)
+    recs = []
+    for name in a.names:
+        rec = load(name)
+        if not rec.get("prompted_at"):
+            emit({"error": f"{rec['name']} was never prompted"}, 2)
+        recs.append(rec)
+    multi = len(recs) > 1
     deadline = time.time() + a.timeout
     stall_sec = float(os.environ.get("NAKAMA_STALL_SEC", str(STALL_SEC)))
     me = os.environ.get("NAKAMA_AGENT", ORCH)
 
-    def done(status, **extra):
+    def done_for(rec, status, **extra):
         emit({"name": rec["name"], "status": status, "rounds": rec["rounds"],
               "result": str(agent_dir(rec) / "result.md"), **extra})
 
+    def settled_done(rec, status, next_hop, hint, done):
+        extra = {}
+        before = rec.get("git_before")
+        if before and rec["mode"] == "read":
+            if not rec.get("receipt"):
+                # Taken once, at the first settled result: later checks would blame the worker for the builder's moves.
+                # pi keeps bash and write in read mode, so that mode is only an instruction: fail closed on its effect.
+                now = git_state(rec)
+                bad = now is None or any(now[k] != before[k] for k in ("head", "stash", "tree"))
+                receipt = {"status": "tampered" if bad else status, "reviewed_head": before["head"],
+                           "head_at_result": now and now["head"]}
+                rec["receipt"] = receipt
+                patch_record(rec["name"], receipt=receipt)
+            if rec["receipt"]["status"] == "tampered":
+                done("tampered", reason="read-only worker changed HEAD, the stash or files outside .agent/")
+            extra["reviewed_head"] = rec["receipt"]["reviewed_head"]
+        if next_hop:
+            extra["next"] = next_hop
+        if hint:
+            extra["hint"] = hint
+        if status == "succeeded" and not next_hop:
+            extra["warnings"] = ["no_next_hop"]
+        if info := steps_info(rec):
+            extra["steps"] = info
+            if (info["reported"] and info["done"] is not None
+                    and int(info["reported"].split("/", 1)[0]) != info["done"]):
+                extra.setdefault("warnings", []).append("steps_mismatch")
+        if a.skip_hooks is not None:
+            extra["hook_skipped"] = a.skip_hooks
+        elif outcome := settle_hook(rec, status, next_hop):
+            code, output = outcome
+            if code == 1:
+                done("gaps", result_status=status, hook="post-settle", hook_output=output, **extra)
+            if code != 0:
+                extra.setdefault("warnings", []).append("hook_error")
+                extra["hook_output"] = output
+        done(status, **extra)
+
+    if not multi:
+        rec = recs[0]
+
+        def done(status, **extra):
+            done_for(rec, status, **extra)
+
+        while True:
+            state = agent_status(rec["name"])
+            status, next_hop, hint = fresh_result(rec)
+            # A fresh result counts only once the agent has settled: it may still commit or rewrite it.
+            if status and state in ("idle", "done", None):
+                settled_done(rec, status, next_hop, hint, done)
+            # Unread mail makes every wait return at once: read it with nakama inbox.
+            if mail := unread(me):
+                done("message", messages=[str(f) for f in mail])
+            if state is None:
+                done("failed", reason="agent or pane gone")
+            if state == "blocked":
+                done("blocked", screen=screen(rec["name"]))
+            if over_budget(rec):
+                done("over_budget", screen=screen(rec["name"]))
+            if state == "working":
+                current = visible(rec["name"])
+                if prompt_in_tail(current):
+                    done("blocked", screen=current)
+                screen_sig = re.sub(r"[^A-Za-z]+", "", current)
+                now = time.time()
+                if screen_sig != rec.get("screen_sig"):
+                    rec.update(screen_sig=screen_sig, screen_changed_at=now)
+                    patch_record(rec["name"], screen_sig=screen_sig, screen_changed_at=now)
+                else:
+                    idle_seconds = now - rec.get("screen_changed_at", now)
+                    if idle_seconds >= stall_sec:
+                        done("stalled", screen=current, idle_seconds=int(idle_seconds))
+            settled = state in ("idle", "done")
+            since = time.time() - max(rec["prompted_at"], rec["nudged_at"] or 0)
+            if settled and since >= GRACE_SEC:
+                if rec["nudged_at"]:
+                    done("failed", reason="no fresh result.md after one nudge")
+                rec["nudged_at"] = time.time()
+                patch_record(rec["name"], nudged_at=rec["nudged_at"])
+                rel = agent_dir(rec).relative_to(rec["worktree"])
+                send_text(rec["name"], f"Write {rel}/result.md as your task file requires.", check=False)
+                continue
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                done("running")
+            if not settled:
+                ms = int(max(min(remaining, CHECK_SEC) * 1000, 3000))
+                wait_agent(rec["name"], ms)
+            time.sleep(POLL_SEC)
+
     while True:
-        state = agent_status(rec["name"])
-        status, next_hop, hint = fresh_result(rec)
-        # A fresh result counts only once the agent has settled: it may still commit or rewrite it.
-        if status and state in ("idle", "done", None):
-            extra = {}
-            before = rec.get("git_before")
-            if before and rec["mode"] == "read":
-                if not rec.get("receipt"):
-                    # Taken once, at the first settled result: later checks would blame the worker for the builder's moves.
-                    # pi keeps bash and write in read mode, so that mode is only an instruction: fail closed on its effect.
-                    now = git_state(rec)
-                    bad = now is None or any(now[k] != before[k] for k in ("head", "stash", "tree"))
-                    receipt = {"status": "tampered" if bad else status, "reviewed_head": before["head"],
-                               "head_at_result": now and now["head"]}
-                    rec["receipt"] = receipt
-                    patch_record(rec["name"], receipt=receipt)
-                if rec["receipt"]["status"] == "tampered":
-                    done("tampered", reason="read-only worker changed HEAD, the stash or files outside .agent/")
-                extra["reviewed_head"] = rec["receipt"]["reviewed_head"]
-            if next_hop:
-                extra["next"] = next_hop
-            if hint:
-                extra["hint"] = hint
-            if status == "succeeded" and not next_hop:
-                extra["warnings"] = ["no_next_hop"]
-            if info := steps_info(rec):
-                extra["steps"] = info
-                if (info["reported"] and info["done"] is not None
-                        and int(info["reported"].split("/", 1)[0]) != info["done"]):
-                    extra.setdefault("warnings", []).append("steps_mismatch")
-            if a.skip_hooks is not None:
-                extra["hook_skipped"] = a.skip_hooks
-            elif outcome := settle_hook(rec, status, next_hop):
-                code, output = outcome
-                if code == 1:
-                    done("gaps", result_status=status, hook="post-settle", hook_output=output, **extra)
-                if code != 0:
-                    extra.setdefault("warnings", []).append("hook_error")
-                    extra["hook_output"] = output
-            done(status, **extra)
-        # Unread mail makes every wait return at once: read it with nakama inbox.
+        states = [agent_status(rec["name"]) for rec in recs]
+        # (a) The first worker in the order given with a settled fresh result.
+        for rec, state in zip(recs, states):
+            status, next_hop, hint = fresh_result(rec)
+            if status and state in ("idle", "done", None):
+                settled_done(rec, status, next_hop, hint,
+                             lambda s, r=rec, **extra: done_for(r, s, **extra))
+        # (b) Unread mail, naming the sender of the first message.
         if mail := unread(me):
-            done("message", messages=[str(f) for f in mail])
-        if state is None:
-            done("failed", reason="agent or pane gone")
-        if state == "blocked":
-            done("blocked", screen=screen(rec["name"]))
-        if over_budget(rec):
-            done("over_budget", screen=screen(rec["name"]))
-        if state == "working":
-            current = visible(rec["name"])
-            if prompt_in_tail(current):
-                done("blocked", screen=current)
-            screen_sig = re.sub(r"[^A-Za-z]+", "", current)
-            now = time.time()
-            if screen_sig != rec.get("screen_sig"):
-                rec.update(screen_sig=screen_sig, screen_changed_at=now)
-                patch_record(rec["name"], screen_sig=screen_sig, screen_changed_at=now)
-            else:
-                idle_seconds = now - rec.get("screen_changed_at", now)
-                if idle_seconds >= stall_sec:
-                    done("stalled", screen=current, idle_seconds=int(idle_seconds))
-        settled = state in ("idle", "done")
-        since = time.time() - max(rec["prompted_at"], rec["nudged_at"] or 0)
-        if settled and since >= GRACE_SEC:
-            if rec["nudged_at"]:
-                done("failed", reason="no fresh result.md after one nudge")
-            rec["nudged_at"] = time.time()
-            patch_record(rec["name"], nudged_at=rec["nudged_at"])
-            rel = agent_dir(rec).relative_to(rec["worktree"])
-            send_text(rec["name"], f"Write {rel}/result.md as your task file requires.", check=False)
-            continue
+            parts = mail_parts(mail[0])
+            emit({"name": parts[1] if parts else None, "status": "message",
+                  "messages": [str(f) for f in mail]})
+        # (c) The first worker in the order given with a problem.
+        for rec, state in zip(recs, states):
+            if state is None:
+                done_for(rec, "failed", reason="agent or pane gone")
+            if state == "blocked":
+                done_for(rec, "blocked", screen=screen(rec["name"]))
+            if over_budget(rec):
+                done_for(rec, "over_budget", screen=screen(rec["name"]))
+            if state == "working":
+                current = visible(rec["name"])
+                if prompt_in_tail(current):
+                    done_for(rec, "blocked", screen=current)
+                screen_sig = re.sub(r"[^A-Za-z]+", "", current)
+                now = time.time()
+                if screen_sig != rec.get("screen_sig"):
+                    rec.update(screen_sig=screen_sig, screen_changed_at=now)
+                    patch_record(rec["name"], screen_sig=screen_sig, screen_changed_at=now)
+                else:
+                    idle_seconds = now - rec.get("screen_changed_at", now)
+                    if idle_seconds >= stall_sec:
+                        done_for(rec, "stalled", screen=current, idle_seconds=int(idle_seconds))
+            settled = state in ("idle", "done")
+            since = time.time() - max(rec["prompted_at"], rec["nudged_at"] or 0)
+            if settled and since >= GRACE_SEC:
+                if rec["nudged_at"]:
+                    done_for(rec, "failed", reason="no fresh result.md after one nudge")
+                rec["nudged_at"] = time.time()
+                patch_record(rec["name"], nudged_at=rec["nudged_at"])
+                rel = agent_dir(rec).relative_to(rec["worktree"])
+                send_text(rec["name"], f"Write {rel}/result.md as your task file requires.", check=False)
+                continue
         remaining = deadline - time.time()
         if remaining <= 0:
-            done("running")
-        if not settled:
-            ms = int(max(min(remaining, CHECK_SEC) * 1000, 3000))
-            wait_agent(rec["name"], ms)
-        time.sleep(POLL_SEC)
+            emit({"names": [rec["name"] for rec in recs], "status": "running"})
+        time.sleep(min(POLL_SEC, remaining))
 
 
 def inbox_dir(name, session=None):
@@ -2761,10 +2823,10 @@ def main():
     s.add_argument("--answer", action="store_true", help="answer to needs_input; does not count as a round")
     s.add_argument("--skip-hooks", metavar="REASON", help="skip the pre-prompt hook; the reason is reported and saved")
 
-    s = sub.add_parser("wait", help="wait for a worker's result",
+    s = sub.add_parser("wait", help="wait for one or more workers' results",
                        description="Return succeeded/partial/failed/needs_input/malformed (with a Status hint)/blocked/stalled/over_budget/message, "
-                                   "or running when --timeout passes (call it again).")
-    s.add_argument("name", help="agent name")
+                                   "or running when --timeout passes (call it again). With several names, return the first event across them.")
+    s.add_argument("names", nargs="+", metavar="name", help="agent name (one or more)")
     s.add_argument("--timeout", type=float, default=280, metavar="SEC", help="seconds before returning running (default: 280)")
     s.add_argument("--skip-hooks", metavar="REASON", help="skip the post-settle hook; the reason is reported")
 

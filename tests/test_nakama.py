@@ -290,6 +290,13 @@ class NakamaTest(unittest.TestCase):
     def result(self, out):
         return str(Path(out["dir"], "result.md"))
 
+    def two_prompted_workers(self):
+        a, b = self.launch(), self.launch()
+        for out in (a, b):
+            self.task(out)
+            self.nakama("prompt", out["name"], "task.md")
+        return a, b
+
     def help_text(self, *args):
         return subprocess.run([sys.executable, str(NAKAMA), *args, "--help"],
                               capture_output=True, text=True).stdout
@@ -1692,6 +1699,129 @@ class NakamaTest(unittest.TestCase):
         self.nakama("prompt", out["name"], "task.md")
         self.set_state(status="working")
         self.assertEqual(self.nakama("wait", out["name"], "--timeout", "0")[1]["status"], "running")
+
+    def test_wait_single_name_shapes_unchanged(self):
+        out = self.launch()
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        self.set_state(status="working")
+        rc, running = self.nakama("wait", out["name"], "--timeout", "0")
+        self.assertEqual(running, {"name": out["name"], "status": "running", "rounds": 0,
+                                   "result": self.result(out)})
+        worker = {**self.env, "NAKAMA_AGENT": out["name"]}
+        self.nakama("send", "orchestrator", "ask", self.msg("pick"), env=worker)
+        mail = sorted(self.orch_box().glob("*.md"))[0]
+        rc, message = self.nakama("wait", out["name"], "--timeout", "0")
+        self.assertEqual(message, {"name": out["name"], "status": "message", "rounds": 0,
+                                   "result": self.result(out), "messages": [str(mail)]})
+
+    def test_wait_multiple_returns_b_result_while_a_working(self):
+        a, b = self.two_prompted_workers()
+        time.sleep(0.01)
+        Path(self.result(b)).write_text("Status: succeeded\nNext: none\n")
+        self.set_state(status="working", statuses={a["name"]: "working", b["name"]: "idle"})
+        rc, res = self.nakama("wait", a["name"], b["name"], "--timeout", "5")
+        self.assertEqual(rc, 0)
+        self.assertEqual((res["name"], res["status"]), (b["name"], "succeeded"))
+        self.assertEqual(res["result"], self.result(b))
+        self.assertEqual(self.nakama("wait", a["name"], "--timeout", "0")[1]["status"], "running")
+
+    def test_wait_multiple_returns_first_named_when_both_settled(self):
+        a, b = self.two_prompted_workers()
+        time.sleep(0.01)
+        for out in (a, b):
+            Path(self.result(out)).write_text("Status: succeeded\nNext: none\n")
+        self.set_state(status="idle", statuses={a["name"]: "idle", b["name"]: "idle"})
+        self.assertEqual(self.nakama("wait", a["name"], b["name"], "--timeout", "5")[1]["name"],
+                         a["name"])
+        self.assertEqual(self.nakama("wait", b["name"], a["name"], "--timeout", "5")[1]["name"],
+                         b["name"])
+
+    def test_wait_multiple_returns_message_with_sender_name(self):
+        a, b = self.two_prompted_workers()
+        self.set_state(status="working", statuses={a["name"]: "working", b["name"]: "working"})
+        worker = {**self.env, "NAKAMA_AGENT": a["name"]}
+        self.nakama("send", "orchestrator", "ask", self.msg("pick"), env=worker)
+        mail = sorted(self.orch_box().glob("*.md"))[0]
+        res = self.nakama("wait", a["name"], b["name"], "--timeout", "5")[1]
+        self.assertEqual(res, {"name": a["name"], "status": "message", "messages": [str(mail)]})
+
+    def test_wait_multiple_message_name_is_null_for_unparseable_mail(self):
+        a, b = self.two_prompted_workers()
+        self.set_state(status="working", statuses={a["name"]: "working", b["name"]: "working"})
+        box = self.orch_box()
+        box.mkdir(parents=True, exist_ok=True)
+        stray = box / "notes.md"
+        stray.write_text("stray note")
+        res = self.nakama("wait", a["name"], b["name"], "--timeout", "0")[1]
+        self.assertEqual(res, {"name": None, "status": "message", "messages": [str(stray)]})
+
+    def test_wait_multiple_returns_b_result_even_when_a_blocked(self):
+        a, b = self.two_prompted_workers()
+        time.sleep(0.01)
+        Path(self.result(b)).write_text("Status: succeeded\nNext: none\n")
+        self.set_state(status="blocked", statuses={a["name"]: "blocked", b["name"]: "idle"})
+        res = self.nakama("wait", a["name"], b["name"], "--timeout", "5")[1]
+        self.assertEqual((res["name"], res["status"]), (b["name"], "succeeded"))
+
+    def test_wait_multiple_returns_a_blocked_when_b_working(self):
+        a, b = self.two_prompted_workers()
+        self.set_state(status="working", statuses={a["name"]: "blocked", b["name"]: "working"})
+        res = self.nakama("wait", a["name"], b["name"], "--timeout", "5")[1]
+        self.assertEqual((res["name"], res["status"]), (a["name"], "blocked"))
+        self.assertIn("screen", res)
+
+    def test_wait_multiple_returns_first_named_problem_in_order(self):
+        a, b = self.two_prompted_workers()
+        self.set_state(status=None, statuses={a["name"]: "blocked", b["name"]: None})
+        res = self.nakama("wait", a["name"], b["name"], "--timeout", "5")[1]
+        self.assertEqual((res["name"], res["status"]), (a["name"], "blocked"))
+
+    def test_wait_multiple_reports_over_budget(self):
+        a, b = self.two_prompted_workers()
+        record = self.root / "records" / f"{a['name']}.json"
+        rec = json.loads(record.read_text())
+        rec.update(budget_min=0, extended_min=0)
+        record.write_text(json.dumps(rec))
+        self.set_state(status="working", statuses={a["name"]: "working", b["name"]: "working"})
+        res = self.nakama("wait", a["name"], b["name"], "--timeout", "5")[1]
+        self.assertEqual((res["name"], res["status"]), (a["name"], "over_budget"))
+
+    def test_wait_multiple_timeout_returns_names_and_running(self):
+        a, b = self.two_prompted_workers()
+        self.set_state(status="working", statuses={a["name"]: "working", b["name"]: "working"})
+        rc, res = self.nakama("wait", a["name"], b["name"], "--timeout", "0")
+        self.assertEqual((rc, res), (0, {"names": [a["name"], b["name"]], "status": "running"}))
+
+    def test_wait_multiple_rejects_unknown_or_unprompted_name(self):
+        a, b = self.two_prompted_workers()
+        rc, err = self.nakama("wait", a["name"], "nobody", "--timeout", "0")
+        self.assertEqual(rc, 2)
+        self.assertIn("nobody", err["error"])
+        never = self.launch()
+        rc, err = self.nakama("wait", a["name"], never["name"], "--timeout", "0")
+        self.assertEqual(rc, 2)
+        self.assertIn(never["name"], err["error"])
+
+    def test_wait_multiple_nudging_one_worker_does_not_delay_checking_others(self):
+        a, b = self.two_prompted_workers()
+        self.set_state(status="idle", statuses={a["name"]: "idle", b["name"]: None})
+        res = self.nakama("wait", a["name"], b["name"], "--timeout", "5")[1]
+        self.assertEqual((res["name"], res["status"], res["reason"]),
+                         (b["name"], "failed", "agent or pane gone"))
+        self.assertIsNotNone(self.record(a["name"])["nudged_at"])
+
+    def test_wait_multiple_sleeps_between_polls_without_wait_agent(self):
+        a, b = self.two_prompted_workers()
+        self.set_state(status="working", statuses={a["name"]: "working", b["name"]: "working"})
+        self.log.write_text("")
+        start = time.time()
+        env = {**self.env, "NAKAMA_POLL_SEC": "2"}
+        rc, res = self.nakama("wait", a["name"], b["name"], "--timeout", "0.2", env=env)
+        elapsed = time.time() - start
+        self.assertEqual(res["status"], "running")
+        self.assertLess(elapsed, 1.5)
+        self.assertFalse(any(c[1:3] == ["agent", "wait"] for c in self.calls()))
 
     def test_wait_reports_stalled_after_unchanged_screen(self):
         out = self.launch()

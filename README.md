@@ -138,6 +138,13 @@ nakama teardown b1-fix-login
 adds budget, and `nakama inbox` reads mail. `nakama <command> --help` covers
 each one; `skills/nakama/SKILL.md` has the full table.
 
+With several workers running, `nakama wait <name>...` watches them all: run one
+background wait over all running workers. After an event, handle it and wait
+again on the workers still running, leaving out the one that was returned until
+it is prompted again or its problem is cleared, because it would return again at
+once. When you launch another worker, stop the running wait and start one that
+includes it.
+
 For tasks too large for one session but touching the same files, define ordered `## Steps` in `task.md` and commit each checked step with a `Nakama-Step: <k>/<N>` trailer. To pause, `nakama pause <name>|--all` asks builders to leave changes uncommitted and write `## Resume`, then closes their tabs (`--all` also stops the read-only reviewers in that session); `nakama resume <name>` continues from the retained worktree and keeps the budget already spent.
 
 ## One Herdr app space per ticket
