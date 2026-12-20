@@ -592,6 +592,7 @@ class NakamaTest(unittest.TestCase):
             sent = nakama.send_one(worker, "orchestrator", "info", src, None)
             self.assertEqual(sent["status"], "sent")
             self.assertEqual(len(list(box.glob("*.md"))), 1)
+            self.assertEqual(Path(sent["file"]).read_text(), "complete body")
 
     def test_inbox_returns_stray_file_as_unparsed_and_marks_it_read(self):
         out = self.launch()
@@ -616,6 +617,22 @@ class NakamaTest(unittest.TestCase):
         self.assertFalse(stray.exists())
         self.assertEqual((box / "notes.read").read_text(), "stray note")
         self.assertNotEqual(self.nakama("wait", out["name"], "--timeout", "0")[1]["status"], "message")
+
+    def test_inbox_returns_valid_message_with_non_utf8_stray_file(self):
+        box = self.orch_box()
+        box.mkdir(parents=True, exist_ok=True)
+        valid = box / "1000000000000000000.b1-a.ask.md"
+        valid.write_text("question")
+        stray = box / "stray.md"
+        stray.write_bytes(b"\xff\xfe bad")
+        rc, inbox = self.nakama("inbox")
+        self.assertEqual(rc, 0, inbox)
+        self.assertEqual(len(inbox["messages"]), 2)
+        self.assertEqual((inbox["messages"][0]["from"], inbox["messages"][0]["kind"],
+                          inbox["messages"][0]["text"]), ("b1-a", "ask", "question"))
+        self.assertEqual((inbox["messages"][1]["from"], inbox["messages"][1]["kind"],
+                          inbox["messages"][1]["file"]), (None, None, str(stray)))
+        self.assertIn("bad", inbox["messages"][1]["text"])
 
     def test_inbox_skips_a_message_another_reader_took(self):
         box = self.orch_box()
@@ -1714,6 +1731,105 @@ class NakamaTest(unittest.TestCase):
         rc, message = self.nakama("wait", out["name"], "--timeout", "0")
         self.assertEqual(message, {"name": out["name"], "status": "message", "rounds": 0,
                                    "result": self.result(out), "messages": [str(mail)]})
+
+    def test_wait_single_name_json_succeeded(self):
+        out = self.launch()
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        time.sleep(0.01)
+        Path(self.result(out)).write_text("Status: succeeded\nNext: review\n")
+        self.set_state(status="idle")
+        res = self.nakama("wait", out["name"], "--timeout", "5")[1]
+        self.assertEqual(res, {"name": out["name"], "status": "succeeded", "rounds": 0,
+                               "result": self.result(out), "next": "review"})
+
+    def test_wait_single_name_json_failed_agent_gone(self):
+        out = self.launch()
+        self.task(out)
+        self.set_state(status=None)
+        self.nakama("prompt", out["name"], "task.md")
+        res = self.nakama("wait", out["name"], "--timeout", "5")[1]
+        self.assertEqual(res, {"name": out["name"], "status": "failed", "rounds": 0,
+                               "result": self.result(out), "reason": "agent or pane gone"})
+
+    def test_wait_single_name_json_failed_after_nudge(self):
+        out = self.launch()
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        self.set_state(status="idle")
+        res = self.nakama("wait", out["name"], "--timeout", "5")[1]
+        self.assertEqual(res, {"name": out["name"], "status": "failed", "rounds": 0,
+                               "result": self.result(out),
+                               "reason": "no fresh result.md after one nudge"})
+
+    def test_wait_single_name_json_blocked(self):
+        out = self.launch()
+        self.task(out)
+        self.set_state(status="blocked")
+        self.nakama("prompt", out["name"], "task.md")
+        res = self.nakama("wait", out["name"], "--timeout", "5")[1]
+        self.assertEqual(res, {"name": out["name"], "status": "blocked", "rounds": 0,
+                               "result": self.result(out), "screen": "SCREEN\n"})
+
+    def test_wait_single_name_json_over_budget(self):
+        out = self.launch()
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        self.set_state(status="working")
+        record = self.root / "records" / f"{out['name']}.json"
+        rec = json.loads(record.read_text())
+        rec["prompted_at"] -= 46 * 60
+        record.write_text(json.dumps(rec))
+        res = self.nakama("wait", out["name"], "--timeout", "5")[1]
+        self.assertEqual(res, {"name": out["name"], "status": "over_budget", "rounds": 0,
+                               "result": self.result(out), "screen": "SCREEN\n"})
+
+    def test_wait_single_name_json_stalled(self):
+        out = self.launch()
+        self.task(out)
+        self.nakama("prompt", out["name"], "task.md")
+        screen = "Thinking 12:34\nGenerating 99%"
+        self.set_state(status="working", screen=screen)
+        record = self.root / "records" / f"{out['name']}.json"
+        rec = json.loads(record.read_text())
+        rec["screen_sig"] = re.sub(r"[^A-Za-z]+", "", screen + "\n")
+        rec["screen_changed_at"] = 990.0
+        record.write_text(json.dumps(rec))
+        loader = importlib.machinery.SourceFileLoader("nakama_wait_json_stalled", str(NAKAMA))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        nakama = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, {**self.env, "NAKAMA_STALL_SEC": "0"}):
+            loader.exec_module(nakama)
+            captured = {}
+
+            def fake_emit(obj, code=0):
+                captured["obj"] = obj
+                captured["code"] = code
+                raise SystemExit(code)
+
+            fake_time = SimpleNamespace(time=lambda: 1000.0, sleep=lambda _s: None)
+            with mock.patch.object(nakama, "time", fake_time):
+                with mock.patch.object(nakama, "emit", fake_emit):
+                    with self.assertRaises(SystemExit):
+                        nakama.cmd_wait(SimpleNamespace(names=[out["name"]], timeout=5, skip_hooks=None))
+        self.assertEqual(captured["code"], 0)
+        self.assertEqual(captured["obj"], {"name": out["name"], "status": "stalled", "rounds": 0,
+                                           "result": self.result(out), "screen": screen + "\n",
+                                           "idle_seconds": 10})
+
+    def test_wait_drops_repeated_names_keeping_order(self):
+        a, b = self.two_prompted_workers()
+        self.set_state(status="working", statuses={a["name"]: "working", b["name"]: "working"})
+        res = self.nakama("wait", b["name"], a["name"], b["name"], "--timeout", "0")[1]
+        self.assertEqual(res, {"names": [b["name"], a["name"]], "status": "running"})
+        self.set_state(status="idle", statuses={a["name"]: "idle"})
+        self.log.write_text("")
+        res = self.nakama("wait", a["name"], a["name"], "--timeout", "0")[1]
+        self.assertEqual(res, {"name": a["name"], "status": "failed", "rounds": 0,
+                               "result": self.result(a),
+                               "reason": "no fresh result.md after one nudge"})
+        nudges = [c for c in self.calls() if c[1:3] == ["agent", "prompt"] and c[3] == a["name"]]
+        self.assertEqual(len(nudges), 1)
 
     def test_wait_multiple_returns_b_result_while_a_working(self):
         a, b = self.two_prompted_workers()

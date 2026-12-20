@@ -1310,8 +1310,9 @@ def settle_hook(rec, status, next_hop):
 
 
 def cmd_wait(a):
+    names = list(dict.fromkeys(a.names))
     recs = []
-    for name in a.names:
+    for name in names:
         rec = load(name)
         if not rec.get("prompted_at"):
             emit({"error": f"{rec['name']} was never prompted"}, 2)
@@ -1363,21 +1364,24 @@ def cmd_wait(a):
                 extra["hook_output"] = output
         done(status, **extra)
 
-    if not multi:
-        rec = recs[0]
-
-        def done(status, **extra):
-            done_for(rec, status, **extra)
-
-        while True:
-            state = agent_status(rec["name"])
+    while True:
+        states = [agent_status(rec["name"]) for rec in recs]
+        # A fresh result counts only once the agent has settled: it may still commit or rewrite it.
+        for rec, state in zip(recs, states):
             status, next_hop, hint = fresh_result(rec)
-            # A fresh result counts only once the agent has settled: it may still commit or rewrite it.
             if status and state in ("idle", "done", None):
-                settled_done(rec, status, next_hop, hint, done)
-            # Unread mail makes every wait return at once: read it with nakama inbox.
-            if mail := unread(me):
-                done("message", messages=[str(f) for f in mail])
+                settled_done(rec, status, next_hop, hint,
+                             lambda s, r=rec, **extra: done_for(r, s, **extra))
+        # Unread mail makes every wait return at once: read it with nakama inbox.
+        if mail := unread(me):
+            if multi:
+                parts = mail_parts(mail[0])
+                emit({"name": parts[1] if parts else None, "status": "message",
+                      "messages": [str(f) for f in mail]})
+            done_for(recs[0], "message", messages=[str(f) for f in mail])
+        nudged_single = False
+        for rec, state in zip(recs, states):
+            done = lambda s, r=rec, **extra: done_for(r, s, **extra)
             if state is None:
                 done("failed", reason="agent or pane gone")
             if state == "blocked":
@@ -1406,63 +1410,24 @@ def cmd_wait(a):
                 patch_record(rec["name"], nudged_at=rec["nudged_at"])
                 rel = agent_dir(rec).relative_to(rec["worktree"])
                 send_text(rec["name"], f"Write {rel}/result.md as your task file requires.", check=False)
+                if not multi:
+                    nudged_single = True
+                    break
                 continue
-            remaining = deadline - time.time()
-            if remaining <= 0:
-                done("running")
-            if not settled:
-                ms = int(max(min(remaining, CHECK_SEC) * 1000, 3000))
-                wait_agent(rec["name"], ms)
-            time.sleep(POLL_SEC)
-
-    while True:
-        states = [agent_status(rec["name"]) for rec in recs]
-        # (a) The first worker in the order given with a settled fresh result.
-        for rec, state in zip(recs, states):
-            status, next_hop, hint = fresh_result(rec)
-            if status and state in ("idle", "done", None):
-                settled_done(rec, status, next_hop, hint,
-                             lambda s, r=rec, **extra: done_for(r, s, **extra))
-        # (b) Unread mail, naming the sender of the first message.
-        if mail := unread(me):
-            parts = mail_parts(mail[0])
-            emit({"name": parts[1] if parts else None, "status": "message",
-                  "messages": [str(f) for f in mail]})
-        # (c) The first worker in the order given with a problem.
-        for rec, state in zip(recs, states):
-            if state is None:
-                done_for(rec, "failed", reason="agent or pane gone")
-            if state == "blocked":
-                done_for(rec, "blocked", screen=screen(rec["name"]))
-            if over_budget(rec):
-                done_for(rec, "over_budget", screen=screen(rec["name"]))
-            if state == "working":
-                current = visible(rec["name"])
-                if prompt_in_tail(current):
-                    done_for(rec, "blocked", screen=current)
-                screen_sig = re.sub(r"[^A-Za-z]+", "", current)
-                now = time.time()
-                if screen_sig != rec.get("screen_sig"):
-                    rec.update(screen_sig=screen_sig, screen_changed_at=now)
-                    patch_record(rec["name"], screen_sig=screen_sig, screen_changed_at=now)
-                else:
-                    idle_seconds = now - rec.get("screen_changed_at", now)
-                    if idle_seconds >= stall_sec:
-                        done_for(rec, "stalled", screen=current, idle_seconds=int(idle_seconds))
-            settled = state in ("idle", "done")
-            since = time.time() - max(rec["prompted_at"], rec["nudged_at"] or 0)
-            if settled and since >= GRACE_SEC:
-                if rec["nudged_at"]:
-                    done_for(rec, "failed", reason="no fresh result.md after one nudge")
-                rec["nudged_at"] = time.time()
-                patch_record(rec["name"], nudged_at=rec["nudged_at"])
-                rel = agent_dir(rec).relative_to(rec["worktree"])
-                send_text(rec["name"], f"Write {rel}/result.md as your task file requires.", check=False)
-                continue
+        if nudged_single:
+            continue
         remaining = deadline - time.time()
         if remaining <= 0:
-            emit({"names": [rec["name"] for rec in recs], "status": "running"})
-        time.sleep(min(POLL_SEC, remaining))
+            if multi:
+                emit({"names": [rec["name"] for rec in recs], "status": "running"})
+            done_for(recs[0], "running")
+        if not multi:
+            if states[0] not in ("idle", "done"):
+                ms = int(max(min(remaining, CHECK_SEC) * 1000, 3000))
+                wait_agent(recs[0]["name"], ms)
+            time.sleep(POLL_SEC)
+        else:
+            time.sleep(min(POLL_SEC, remaining))
 
 
 def inbox_dir(name, session=None):
@@ -1574,7 +1539,7 @@ def cmd_inbox(a):
             except FileNotFoundError:
                 continue
         try:
-            text = target.read_text()
+            text = target.read_text(errors="replace")
         except FileNotFoundError:
             continue
         messages.append({"from": sender, "kind": kind, "file": str(f), "text": text})

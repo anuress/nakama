@@ -139,11 +139,16 @@ adds budget, and `nakama inbox` reads mail. `nakama <command> --help` covers
 each one; `skills/nakama/SKILL.md` has the full table.
 
 With several workers running, `nakama wait <name>...` watches them all: run one
-background wait over all running workers. After an event, handle it and wait
-again on the workers still running, leaving out the one that was returned until
-it is prompted again or its problem is cleared, because it would return again at
-once. When you launch another worker, stop the running wait and start one that
-includes it.
+background wait over all running workers. After `message`, run `nakama inbox`,
+act on it, and wait again on the same names (the sender is still running). After
+`running`, wait again on the same names. After a settled result, `gaps` or
+`tampered`, run `nakama inbox` too and leave that worker out until it is prompted
+again; leave a gone worker out until it is resumed; put a `blocked`, `stalled`
+or `over_budget` worker back in once handled, or at the latest in the wait after
+the next one (nakama does not announce that a dialog was answered). Stop waiting
+only when every prompted worker has returned a settled result or was torn down.
+When you launch another worker, stop the running wait and start one that includes
+it.
 
 For tasks too large for one session but touching the same files, define ordered `## Steps` in `task.md` and commit each checked step with a `Nakama-Step: <k>/<N>` trailer. To pause, `nakama pause <name>|--all` asks builders to leave changes uncommitted and write `## Resume`, then closes their tabs (`--all` also stops the read-only reviewers in that session); `nakama resume <name>` continues from the retained worktree and keeps the budget already spent.
 
