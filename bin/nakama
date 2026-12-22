@@ -977,13 +977,18 @@ def gate_refusal(rec):
     return gate_check(builder.get("gate"), head.stdout.strip(), parsed["task_hash"])
 
 
+def gate_current(gate, head, task_hash):
+    return (isinstance(gate, dict) and head is not None and task_hash is not None
+            and gate.get("head") == head and gate.get("task_hash") == task_hash)
+
+
 def gate_check(gate, head, task_hash):
     """Reason a stored gate refuses this HEAD and task.md, or None when green and current."""
     if not isinstance(gate, dict):
         return "no_gate"
     if gate.get("status") != "green":
         return "gate_red"
-    if gate.get("head") != head or gate.get("task_hash") != task_hash:
+    if not gate_current(gate, head, task_hash):
         return "gate_stale"
     return None
 
@@ -2966,6 +2971,130 @@ def worker_state(name):
     return (pane_agent(name) or {}).get("agent_status")
 
 
+def done_when_for(rec, parsed):
+    """Current Done-when (n, text) pairs: task.md, else the stored gate's, else []"""
+    if parsed and parsed["done_when"]:
+        return parsed["done_when"]
+    gate = rec.get("gate")
+    if isinstance(gate, dict) and isinstance(gate.get("done_when"), list):
+        return [(item["n"], item.get("text") or "") for item in gate["done_when"]
+                if isinstance(item, dict) and "n" in item]
+    return []
+
+
+def review_sort_key(entry):
+    at = entry.get("at")
+    if not isinstance(at, (int, float)):
+        at = float("-inf")
+    return (at, entry.get("reviewer") or "")
+
+
+def report_task(rec):
+    name = rec["name"]
+    branch = rec.get("branch")
+    worktree = rec.get("worktree")
+    worktree_exists = isinstance(worktree, str) and Path(worktree).is_dir()
+    head = None
+    if worktree_exists:
+        p = worktree_head(worktree)
+        if p is not None and p.returncode == 0 and p.stdout.strip():
+            head = p.stdout.strip()
+    parsed = builder_task(rec) if worktree_exists else None
+    task_hash = parsed["task_hash"] if parsed else None
+    gate = rec.get("gate")
+    gate_out = None
+    if isinstance(gate, dict):
+        gate_is_current = gate_current(gate, head, task_hash)
+        gate_out = {"n": gate.get("n"), "status": gate.get("status"), "head": gate.get("head"),
+                    "log": gate.get("log"), "skipped": gate.get("skipped"),
+                    "missing_done_when": gate.get("missing_done_when"), "current": gate_is_current}
+    reviewers = joined_read_workers(name)
+    entries = []
+    for r in reviewers:
+        stored = r.get("reviews")
+        if not isinstance(stored, list):
+            continue
+        for e in stored:
+            if isinstance(e, dict):
+                entries.append({"reviewer": r["name"], "model": r.get("model"), **e})
+    entries.sort(key=review_sort_key)
+    reviews_out = [{k: e.get(k) for k in
+                    ("reviewer", "model", "status", "reviewed_head", "round", "at")}
+                   for e in entries]
+    items = done_when_for(rec, parsed)
+    done_when_out = []
+    for n, text in items:
+        marking = [e for e in entries
+                   if isinstance(e.get("marks"), dict) and str(n) in e["marks"]]
+        mark = marking[-1]["marks"][str(n)] if marking else None
+        met = [e for e in marking if e["marks"][str(n)] == "met"]
+        met_round = met[0].get("round") if met else None
+        done_when_out.append({"n": n, "text": text, "mark": mark, "met_round": met_round})
+    merged = rec.get("merged")
+    green_current = gate_out is not None and gate_out["status"] == "green" and gate_out["current"]
+    current = current_reviews(reviewers, head, task_hash)
+    not_met = not_met_items(current, items)
+    if merged:
+        stage = "merged"
+    elif rec.get("paused"):
+        stage = "paused"
+    elif green_current and not_met:
+        stage = "not_met"
+    elif green_current and any(receipt_complete(receipt, items) for _r, receipt in current):
+        stage = "reviewed"
+    elif green_current:
+        stage = "gated"
+    elif gate_out is not None and gate_out["current"] and gate_out["status"] == "red":
+        stage = "gate_red"
+    else:
+        try:
+            status, _, _ = fresh_result(rec)
+        except (OSError, ValueError, KeyError, TypeError):
+            status = None
+        if status:
+            stage = status
+        elif not rec.get("prompted_at"):
+            stage = "not_prompted"
+        elif rec.get("closed"):
+            stage = "stopped"
+        else:
+            stage = "running"
+    commands = []
+    if rec.get("paused"):
+        commands = [f"nakama resume {name}"]
+    elif worktree_exists and (rec.get("closed") or merged):
+        commands = [f"wt remove {branch} --yes"]
+    return {"name": name, "stage": stage, "rounds": rec.get("rounds", 0),
+            "extended_min": rec.get("extended_min", 0), "branch": branch,
+            "base": rec.get("base"), "worktree": worktree, "worktree_exists": worktree_exists,
+            "head": head, "gate": gate_out, "reviews": reviews_out, "done_when": done_when_out,
+            "merged": merged, "commands": commands}
+
+
+def cmd_report(a):
+    recs = readable_records()
+    if a.names:
+        by_name = {r["name"]: r for r in recs}
+        selected = []
+        for name in dict.fromkeys(a.names):
+            rec = by_name.get(name)
+            if rec is None or rec.get("mode") != "write" or not rec.get("branch"):
+                emit({"error": f"{name} is not a builder with a branch"}, 2)
+            selected.append(rec)
+    else:
+        selected = [r for r in recs if r.get("mode") == "write" and r.get("branch")]
+        if not a.all:
+            key = session_key(current_session())
+            selected = [r for r in selected if record_session(r) == key]
+    tasks = []
+    for rec in sorted(selected, key=lambda r: r["name"]):
+        try:
+            tasks.append(report_task(rec))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    emit({"tasks": tasks})
+
+
 def cmd_brief(a):
     """Read-only: no record, meta, mail or directory is written here."""
     require_backend()
@@ -3547,6 +3676,11 @@ def main():
     s = sub.add_parser("brief", help="read-only bearings for adopting this session: orchestrator, "
                                      "transcript, notes, workers, unread mail")
     s.add_argument("--closed", action="store_true", help="include closed workers")
+    s = sub.add_parser("report", help="read-only JSON state of builders from records, task files and git",
+                       description="Print the state of every builder task from records, task.md and git. "
+                                   "Read-only: writes nothing and makes no per-worker terminal call.")
+    s.add_argument("names", nargs="*", metavar="name", help="builder names in any session")
+    s.add_argument("--all", action="store_true", help="include builders from every session")
     s = sub.add_parser("note", help="append a timestamped line to this session's handoff notes (notes.md)")
     s.add_argument("text", help="one line; quote it")
     s = sub.add_parser("digest", help="render this session's orchestrator transcript into a "
@@ -3572,6 +3706,7 @@ def main():
     {"launch": cmd_launch, "space": cmd_space, "resume": cmd_resume, "prompt": cmd_prompt, "gate": cmd_gate, "merge": cmd_merge, "wait": cmd_wait, "send": cmd_send, "inbox": cmd_inbox, "extend": cmd_extend,
      "pause": cmd_pause, "teardown": cmd_teardown, "list": cmd_list, "sweep": cmd_sweep, "roles": cmd_roles,
      "doctor": cmd_doctor, "init": cmd_init, "session": cmd_session, "takeover": cmd_takeover, "brief": cmd_brief,
+     "report": cmd_report,
      "note": cmd_note,
      "digest": cmd_digest}[a.cmd](a)
 

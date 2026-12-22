@@ -5199,6 +5199,134 @@ Broken role.
         self.assertIsNone(brief["notes"]["age_minutes"])
         self.assertIn("no_handoff_notes", brief["warnings"])
 
+    def report(self, *args, env=None):
+        return self.nakama("report", *args, env=env)
+
+    def report_row(self, name, *args, env=None):
+        rc, out = self.report(*args, env=env)
+        self.assertEqual(rc, 0, out)
+        return next(row for row in out["tasks"] if row["name"] == name)
+
+    def review_builder(self, task, result="Status: succeeded\nNext: review\n## Done when\n1. met\n",
+                       review_result="Status: succeeded\nNext: merge\n## Done when\n1. met\n"):
+        builder = self.gate_worker(task, result)
+        rc, gate = self.nakama("gate", builder["name"])
+        self.assertEqual((rc, gate["status"]), (0, "green"), gate)
+        rev = self.nakama("launch", "reviewer", "r", "--join", builder["name"])[1]
+        self.task(rev)
+        self.set_state(status="idle", write_on_prompt={
+            "path": str(Path(rev["dir"], "result.md")), "text": review_result})
+        self.assertEqual(self.nakama("prompt", rev["name"], "task.md")[1]["status"], "prompted")
+        self.assertEqual(self.nakama("wait", rev["name"], "--timeout", "5")[1]["status"], "succeeded")
+        return builder, rev
+
+    def test_report_returns_stages_and_per_task_fields(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        reviewed, rev = self.review_builder(task)
+        gated = self.gate_worker(task)
+        self.assertEqual(self.nakama("gate", gated["name"])[1]["status"], "green")
+        red = self.gate_worker("## Acceptance\n```sh\nfalse\n```\n## Done when\n1. works\n")
+        self.assertEqual(self.nakama("gate", red["name"])[1]["status"], "red")
+        paused = self.launch()
+        rec_path = self.root / "records" / f"{paused['name']}.json"
+        rec = json.loads(rec_path.read_text())
+        rec["paused"] = True
+        rec_path.write_text(json.dumps(rec))
+        unprompted = self.launch()
+        merged = self.launch()
+        rec_path = self.root / "records" / f"{merged['name']}.json"
+        rec = json.loads(rec_path.read_text())
+        rec["merged"] = {"into": "main", "head": "deadbeef", "waived": None}
+        rec_path.write_text(json.dumps(rec))
+
+        rc, out = self.report()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(set(out), {"tasks"})
+        self.assertEqual([t["name"] for t in out["tasks"]], sorted(t["name"] for t in out["tasks"]))
+        rows = {t["name"]: t for t in out["tasks"]}
+        self.assertEqual(rows[reviewed["name"]]["stage"], "reviewed")
+        self.assertEqual(rows[gated["name"]]["stage"], "gated")
+        self.assertEqual(rows[red["name"]]["stage"], "gate_red")
+        self.assertEqual(rows[paused["name"]]["stage"], "paused")
+        self.assertEqual(rows[unprompted["name"]]["stage"], "not_prompted")
+        self.assertEqual(rows[merged["name"]]["stage"], "merged")
+        self.assertNotIn(rev["name"], rows)
+        self.assertEqual(set(rows[gated["name"]]), {
+            "name", "stage", "rounds", "extended_min", "branch", "base", "worktree",
+            "worktree_exists", "head", "gate", "reviews", "done_when", "merged", "commands"})
+        self.assertTrue(rows[gated["name"]]["gate"]["current"])
+        self.assertIsNone(rows[unprompted["name"]]["gate"])
+        self.assertEqual(rows[unprompted["name"]]["reviews"], [])
+        self.assertEqual(rows[unprompted["name"]]["done_when"], [])
+        self.assertEqual(rows[paused["name"]]["commands"], [f"nakama resume {paused['name']}"])
+
+    def test_report_done_when_marks_and_met_rounds(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. one\n2. two\n3. three\n"
+        builder = self.gate_worker(task, "Status: succeeded\nNext: review\n## Done when\n1. met\n2. met\n3. met\n")
+        self.assertEqual(self.nakama("gate", builder["name"])[1]["status"], "green")
+        rev = self.nakama("launch", "reviewer", "r", "--join", builder["name"])[1]
+        self.task(rev)
+        rec_path = self.root / "records" / f"{builder['name']}.json"
+        for round_no, marks in ((1, "1. met\n2. not met\n3. met\n"),
+                                (2, "1. not met\n2. met\n3. met\n")):
+            rec = json.loads(rec_path.read_text())
+            rec["rounds"] = round_no
+            rec_path.write_text(json.dumps(rec))
+            self.set_state(status="idle", write_on_prompt={
+                "path": str(Path(rev["dir"], "result.md")),
+                "text": "Status: succeeded\nNext: merge\n## Done when\n" + marks})
+            self.assertEqual(self.nakama("prompt", rev["name"], "task.md")[1]["status"], "prompted")
+            self.assertEqual(self.nakama("wait", rev["name"], "--timeout", "5")[1]["status"], "succeeded")
+        row = self.report_row(builder["name"])
+        self.assertEqual(row["stage"], "not_met")
+        self.assertEqual(row["done_when"], [
+            {"n": 1, "text": "one", "mark": "not met", "met_round": 1},
+            {"n": 2, "text": "two", "mark": "met", "met_round": 2},
+            {"n": 3, "text": "three", "mark": "met", "met_round": 1},
+        ])
+        self.assertEqual([r["round"] for r in row["reviews"]], [1, 2])
+        self.assertEqual(set(row["reviews"][0]),
+                         {"reviewer", "model", "status", "reviewed_head", "round", "at"})
+        self.assertEqual(row["reviews"][0]["reviewer"], rev["name"])
+
+    def test_report_works_with_worktree_removed_and_no_terminal_call(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder = self.gate_worker(task)
+        self.assertEqual(self.nakama("gate", builder["name"])[1]["status"], "green")
+        shutil.rmtree(builder["worktree"])
+        before = len(self.calls())
+        rc, out = self.report()
+        self.assertEqual(rc, 0, out)
+        row = next(t for t in out["tasks"] if t["name"] == builder["name"])
+        self.assertFalse(row["worktree_exists"])
+        self.assertIsNone(row["head"])
+        self.assertFalse(row["gate"]["current"])
+        self.assertEqual(row["done_when"], [{"n": 1, "text": "works", "mark": None, "met_round": None}])
+        new_calls = self.calls()[before:]
+        self.assertEqual([c for c in new_calls if builder["name"] in json.dumps(c)
+                          or c[1:3] in (["agent", "get"], ["agent", "read"], ["agent", "prompt"])], [])
+
+    def test_report_selection_names_all_and_errors(self):
+        a = self.launch()
+        b = self.nakama("launch", "builder", "Other", "--kind", "pi",
+                        env={**self.env, "HERDR_PANE_ID": "pane:B"})[1]
+        rev = self.nakama("launch", "reviewer", "r", "--join", a["name"])[1]
+        (self.root / "records" / "broken.json").write_text("{not json")
+        rec_paths = [self.root / "records" / f"{n}.json" for n in (a["name"], b["name"], rev["name"])]
+        before = {p: p.read_bytes() for p in rec_paths}
+        rc, out = self.report()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([t["name"] for t in out["tasks"]], [a["name"]])
+        rc, out = self.report("--all")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([t["name"] for t in out["tasks"]], sorted([a["name"], b["name"]]))
+        rc, out = self.report(b["name"])
+        self.assertEqual((rc, [t["name"] for t in out["tasks"]]), (0, [b["name"]]))
+        self.assertEqual(self.report("nobody")[0], 2)
+        self.assertEqual(self.report(rev["name"])[0], 2)
+        for p in rec_paths:
+            self.assertEqual(p.read_bytes(), before[p])
+
     def note_env(self, key="cart-rework"):
         self.named_meta(key, "w3:p1")
         return {**self.env, "NAKAMA_SESSION": key}
