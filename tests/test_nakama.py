@@ -1183,7 +1183,7 @@ class NakamaTest(unittest.TestCase):
             "## Goal\nx\n## Steps\n1. a — check: true\n2. b — check: true\n3. c — check: true\n## Acceptance\n- true\n")
         return out
 
-    def read_review(self, prepare=None):
+    def read_review(self, prepare=None, builder_rounds=None):
         """A read-only reviewer joined to a builder whose worktree is a real git repo with one tracked file."""
         builder = self.launch()
         wt = builder["worktree"]
@@ -1193,6 +1193,11 @@ class NakamaTest(unittest.TestCase):
         self.wgit(wt, "commit", "-q", "-m", "a")
         if prepare:
             prepare(wt)
+        if builder_rounds is not None:
+            record = self.root / "records" / f"{builder['name']}.json"
+            rec = json.loads(record.read_text())
+            rec["rounds"] = builder_rounds
+            record.write_text(json.dumps(rec))
         rev = self.nakama("launch", "reviewer", "r", "--join", builder["name"])[1]
         self.task(rev)
         self.set_state(status="idle", write_on_prompt=self.write_result(rev))
@@ -1339,10 +1344,7 @@ class NakamaTest(unittest.TestCase):
             "1": "met", "2": "not met", "3": "met", "4": "not met", "6": "not met"})
 
     def test_wait_receipt_accepts_and_appends_review_for_joined_builder(self):
-        builder, rev = self.read_review()
-        brec = self.record(builder["name"])
-        brec["rounds"] = 2
-        (self.root / "records" / f"{builder['name']}.json").write_text(json.dumps(brec))
+        builder, rev = self.read_review(builder_rounds=2)
         rrec = self.record(rev["name"])
         rrec["task_hash"] = "abc"
         (self.root / "records" / f"{rev['name']}.json").write_text(json.dumps(rrec))
@@ -1413,6 +1415,82 @@ class NakamaTest(unittest.TestCase):
         self.assertEqual(rec["receipt"]["status"], "partial")
         self.assertEqual(rec["receipt"]["marks"], {"1": "not met"})
         self.assertEqual(len(rec["reviews"]), 1)
+
+    def test_wait_gaps_then_worktree_edit_before_rewrite_is_not_accepted(self):
+        builder, rev = self.read_review()
+        Path(rev["dir"], "result.md").write_text(
+            "Status: succeeded\nNext: merge\n## Done when\n1. met\n")
+        self.hook("post-settle", "echo gaps\nexit 1\n")
+        self.assertEqual(self.settle(rev)["status"], "gaps")
+        Path(builder["worktree"], "tracked.txt").write_text("v2")
+        time.sleep(0.01)
+        self.hook("post-settle", "exit 0\n")
+        Path(rev["dir"], "result.md").write_text(
+            "Status: succeeded\nNext: merge\n## Done when\n1. met\n")
+        out = self.settle(rev)
+        self.assertEqual(out["status"], "succeeded")
+        rec = self.record(rev["name"])
+        self.assertFalse(rec["receipt"].get("accepted"))
+        self.assertNotIn("reviews", rec)
+
+    def test_wait_gaps_then_new_commit_before_rewrite_is_not_accepted(self):
+        builder, rev = self.read_review()
+        Path(rev["dir"], "result.md").write_text(
+            "Status: succeeded\nNext: merge\n## Done when\n1. met\n")
+        self.hook("post-settle", "echo gaps\nexit 1\n")
+        self.assertEqual(self.settle(rev)["status"], "gaps")
+        self.wgit(builder["worktree"], "commit", "-q", "--allow-empty", "-m", "builder moved")
+        time.sleep(0.01)
+        self.hook("post-settle", "exit 0\n")
+        Path(rev["dir"], "result.md").write_text(
+            "Status: succeeded\nNext: merge\n## Done when\n1. met\n")
+        out = self.settle(rev)
+        self.assertEqual(out["status"], "succeeded")
+        rec = self.record(rev["name"])
+        self.assertFalse(rec["receipt"].get("accepted"))
+        self.assertNotIn("reviews", rec)
+
+    def test_wait_receipt_round_uses_round_at_prompt_not_settle(self):
+        builder, rev = self.read_review()
+        brec = self.record(builder["name"])
+        brec["rounds"] = 1
+        (self.root / "records" / f"{builder['name']}.json").write_text(json.dumps(brec))
+        Path(rev["dir"], "result.md").write_text(
+            "Status: succeeded\nNext: merge\n## Done when\n1. met\n")
+        self.settle(rev)
+        self.assertEqual(self.record(rev["name"])["receipt"]["round"], 0)
+
+    def test_wait_receipt_round_falls_back_to_builder_rounds_without_joined_round(self):
+        builder, rev = self.read_review()
+        rrec = self.record(rev["name"])
+        rrec.pop("joined_round", None)
+        (self.root / "records" / f"{rev['name']}.json").write_text(json.dumps(rrec))
+        brec = self.record(builder["name"])
+        brec["rounds"] = 2
+        (self.root / "records" / f"{builder['name']}.json").write_text(json.dumps(brec))
+        Path(rev["dir"], "result.md").write_text(
+            "Status: succeeded\nNext: merge\n## Done when\n1. met\n")
+        self.settle(rev)
+        self.assertEqual(self.record(rev["name"])["receipt"]["round"], 2)
+
+    def test_prompt_saves_joined_round_and_answer_resume_leave_it_alone(self):
+        builder, rev = self.joined_review("## Acceptance\n- true\n", gate=False)
+        brec = self.record(builder["name"])
+        brec["rounds"] = 3
+        (self.root / "records" / f"{builder['name']}.json").write_text(json.dumps(brec))
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((rc, out["status"]), (0, "prompted"))
+        self.assertEqual(self.record(rev["name"])["joined_round"], 3)
+        rrec = self.record(rev["name"])
+        rrec["joined_round"] = 7
+        (self.root / "records" / f"{rev['name']}.json").write_text(json.dumps(rrec))
+        self.set_state(status="idle", write_on_prompt=self.write_result(rev))
+        rc, out = self.nakama("prompt", rev["name"], "task.md", "--answer")
+        self.assertEqual(self.record(rev["name"])["joined_round"], 7)
+        self.set_state(status=None, write_on_prompt=self.write_result(rev))
+        rc, out = self.nakama("resume", rev["name"])
+        self.assertEqual((rc, out["status"]), (0, "fresh_primed"))
+        self.assertEqual(self.record(rev["name"])["joined_round"], 7)
 
     def test_wait_skip_hooks_and_hook_error_accept_receipt(self):
         builder, rev = self.read_review()

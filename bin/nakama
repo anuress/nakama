@@ -993,6 +993,12 @@ def reviewer_task_hash(rec):
     return parsed["task_hash"] if parsed and parsed["commands"] else None
 
 
+def reviewer_joined_round(rec):
+    """The joined builder's current rounds, or None when it is not readable."""
+    builder = joined_builder(rec)
+    return builder.get("rounds", 0) if builder is not None else None
+
+
 def result_text(rec):
     try:
         return (agent_dir(rec) / "result.md").read_text()
@@ -1588,6 +1594,7 @@ def prompt_worker(rec, a):
         changes["gate_skipped"] = hook_extra["gate_skipped"]
     if rec.get("mode") == "read" and rec.get("joined") and not a.answer:
         changes["task_hash"] = reviewer_task_hash(rec)
+        changes["joined_round"] = reviewer_joined_round(rec)
     patch_record(rec["name"], **changes)
     emit({"name": rec["name"], "status": "prompted", "file": str(rel), "rounds": rec["rounds"], **hook_extra})
 
@@ -1794,6 +1801,7 @@ def cmd_wait(a):
         extra = {}
         before = rec.get("git_before")
         builder = joined_builder(rec)
+        taken_now = False
         if before and rec["mode"] == "read":
             if not rec.get("receipt"):
                 # Taken once, at the first settled result: later checks would blame the worker for the builder's moves.
@@ -1803,12 +1811,15 @@ def cmd_wait(a):
                 receipt = {"status": "tampered" if bad else status, "reviewed_head": before["head"],
                            "head_at_result": now and now["head"]}
                 if builder is not None:
+                    joined_round = rec.get("joined_round")
                     receipt.update({"marks": review_marks(result_text(rec)),
                                     "task_hash": rec.get("task_hash"),
-                                    "round": builder.get("rounds", 0),
+                                    "round": (joined_round if joined_round is not None
+                                              else builder.get("rounds", 0)),
                                     "at": time.time()})
                 rec["receipt"] = receipt
                 patch_record(rec["name"], receipt=receipt)
+                taken_now = True
             if rec["receipt"]["status"] == "tampered":
                 done("tampered", reason="read-only worker changed HEAD, the stash or files outside .agent/")
             extra["reviewed_head"] = rec["receipt"]["reviewed_head"]
@@ -1838,8 +1849,16 @@ def cmd_wait(a):
         else:
             accepted = True
         if (builder is not None and accepted and rec.get("receipt")
-                and rec["receipt"].get("status") != "tampered"):
-            accept_receipt(rec, status, review_marks(result_text(rec)))
+                and rec["receipt"].get("status") != "tampered"
+                and not rec["receipt"].get("accepted")):
+            if taken_now:
+                same_tree = True
+            else:
+                now = git_state(rec)
+                same_tree = (before is not None and now is not None
+                             and all(now[k] == before[k] for k in ("head", "stash", "tree")))
+            if same_tree:
+                accept_receipt(rec, status, review_marks(result_text(rec)))
         done(status, **extra)
 
     while True:
