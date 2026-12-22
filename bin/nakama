@@ -283,11 +283,34 @@ def save(rec):
         tmp.unlink(missing_ok=True)
 
 
+@contextlib.contextmanager
+def record_lock():
+    """One flock guards every record read-modify-write, so concurrent updates cannot clobber each other."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(STATE_DIR / ".records.lock", os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def update_record(name, fn):
+    """Load, fn(rec), save under the record lock. fn returning False leaves the record unsaved."""
+    with record_lock():
+        rec = load(name)
+        if fn(rec) is False:
+            return rec
+        save(rec)
+        return rec
+
+
 def patch_record(name, **changes):
     """Read-modify-write only the given fields, so a long-running waiter cannot clobber a concurrent update."""
-    rec = load(name)
-    rec.update(changes)
-    save(rec)
+    update_record(name, lambda rec: rec.update(changes))
 
 
 def records():
@@ -1547,14 +1570,23 @@ def cmd_inbox(a):
 
 
 def cmd_extend(a):
-    rec = load(a.name)
-    if rec["budget_min"] + rec["extended_min"] + a.minutes > MAX_BUDGET_MIN:
-        emit({"name": rec["name"], "status": "refused", "budget_min": rec["budget_min"],
-              "extended_min": rec["extended_min"]})
-    rec["extended_min"] += a.minutes
-    save(rec)
-    emit({"name": rec["name"], "status": "extended", "budget_min": rec["budget_min"],
-          "extended_min": rec["extended_min"]})
+    outcome = {}
+
+    def apply(rec):
+        if rec["budget_min"] + rec["extended_min"] + a.minutes > MAX_BUDGET_MIN:
+            outcome["refused"] = (rec["name"], rec["budget_min"], rec["extended_min"])
+            return False
+        rec["extended_min"] += a.minutes
+        outcome["extended"] = (rec["name"], rec["budget_min"], rec["extended_min"])
+
+    update_record(a.name, apply)
+    if "refused" in outcome:
+        name, budget_min, extended_min = outcome["refused"]
+        emit({"name": name, "status": "refused", "budget_min": budget_min,
+              "extended_min": extended_min})
+    name, budget_min, extended_min = outcome["extended"]
+    emit({"name": name, "status": "extended", "budget_min": budget_min,
+          "extended_min": extended_min})
 
 
 def cmd_pause(a):
@@ -2019,20 +2051,21 @@ def cmd_takeover(a):
                 if not path.name.startswith(".") and path != claim and claim_text(path) == key:
                     path.unlink(missing_ok=True)
             # On both paths: a re-run after a crash between the meta write and here repoints the rest.
-            for rec in readable_records():
-                if not rec.get("session") or record_session(rec) != key or rec.get("orch_pane") == here:
-                    continue
-                try:
-                    rec2 = json.loads(record_path(rec["name"]).read_text())
-                except (OSError, ValueError):
-                    skipped.append(rec["name"])
-                    continue
-                if not isinstance(rec2, dict):
-                    skipped.append(rec["name"])
-                    continue
-                rec2["orch_pane"] = here
-                save(rec2)
-                repointed += 1
+            with record_lock():
+                for rec in readable_records():
+                    if not rec.get("session") or record_session(rec) != key or rec.get("orch_pane") == here:
+                        continue
+                    try:
+                        rec2 = json.loads(record_path(rec["name"]).read_text())
+                    except (OSError, ValueError):
+                        skipped.append(rec["name"])
+                        continue
+                    if not isinstance(rec2, dict):
+                        skipped.append(rec["name"])
+                        continue
+                    rec2["orch_pane"] = here
+                    save(rec2)
+                    repointed += 1
     except OSError as exc:
         emit({"error": f"takeover failed: {exc}", "repointed": repointed}, 1)
     # meta still holds the pre-save token: the adoption entry copies it, the next launch replaces it.

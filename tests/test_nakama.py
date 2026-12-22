@@ -1,3 +1,4 @@
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
@@ -9,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -1660,6 +1662,97 @@ class NakamaTest(unittest.TestCase):
         out = self.launch()
         self.assertEqual(self.nakama("extend", out["name"], "120")[1]["status"], "extended")
         self.assertEqual(self.nakama("extend", out["name"], "60")[1]["status"], "refused")
+
+    def test_concurrent_patch_record_calls_lose_neither_field(self):
+        state = Path(self.env["NAKAMA_STATE_DIR"])
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "b1-x.json").write_text(json.dumps(
+            {"name": "b1-x", "rounds": 0, "closed": False}))
+        loader = importlib.machinery.SourceFileLoader("nakama_record_lock", str(NAKAMA))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        nakama = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, self.env):
+            loader.exec_module(nakama)
+        nakama.STATE_DIR = state
+        real_load = nakama.load
+
+        def slow_load(name):
+            rec = real_load(name)
+            time.sleep(0.2)
+            return rec
+
+        nakama.load = slow_load
+        errors = []
+
+        def patch(field, value):
+            try:
+                nakama.patch_record("b1-x", **{field: value})
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=patch, args=("rounds", 1)),
+                   threading.Thread(target=patch, args=("closed", True))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertEqual(errors, [])
+        rec = json.loads((state / "b1-x.json").read_text())
+        self.assertEqual((rec["rounds"], rec["closed"]), (1, True))
+
+    def test_extend_uses_fresh_record_under_record_lock(self):
+        state = Path(self.env["NAKAMA_STATE_DIR"])
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "b1-x.json").write_text(json.dumps(
+            {"name": "b1-x", "budget_min": 45, "extended_min": 0, "rounds": 0}))
+        loader = importlib.machinery.SourceFileLoader("nakama_extend_lock", str(NAKAMA))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        nakama = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, self.env):
+            loader.exec_module(nakama)
+        nakama.STATE_DIR = state
+        emitted = []
+
+        def fake_emit(obj, code=0):
+            emitted.append(obj)
+            raise SystemExit(code)
+
+        nakama.emit = fake_emit
+        real_load = nakama.load
+
+        def slow_load(name):
+            rec = real_load(name)
+            time.sleep(0.2)
+            return rec
+
+        nakama.load = slow_load
+        errors = []
+
+        def extend():
+            try:
+                nakama.cmd_extend(SimpleNamespace(name="b1-x", minutes=10))
+            except SystemExit:
+                pass
+            except BaseException as exc:
+                errors.append(exc)
+
+        def patch():
+            try:
+                nakama.patch_record("b1-x", rounds=3)
+            except BaseException as exc:
+                errors.append(exc)
+
+        first = threading.Thread(target=extend)
+        second = threading.Thread(target=patch)
+        first.start()
+        time.sleep(0.05)
+        second.start()
+        first.join(timeout=10)
+        second.join(timeout=10)
+        self.assertEqual(errors, [])
+        self.assertEqual(emitted[-1]["extended_min"], 10)
+        rec = json.loads((state / "b1-x.json").read_text())
+        self.assertEqual((rec["extended_min"], rec["rounds"]), (10, 3))
 
     def test_over_budget_counts_banked_spent_min(self):
         out = self.launch()
@@ -4552,6 +4645,67 @@ Broken role.
 
     def takeover(self, name, env=None):
         return self.nakama("takeover", name, env=env or {**self.env, "HERDR_PANE_ID": "w3:p2"})
+
+    def test_takeover_waits_for_record_lock_and_changes_only_orch_pane(self):
+        self.named_meta("cart-rework", "w3:p1")
+        self.pane_record("b1-a", "cart-rework", "w3:p1", rounds=0)
+        self.set_state(statuses={"w3:p2": "idle"})
+        state = Path(self.env["NAKAMA_STATE_DIR"])
+        lock_fd = os.open(state / ".records.lock", os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, str(NAKAMA), "takeover", "cart-rework"],
+                env={**self.env, "HERDR_PANE_ID": "w3:p2"}, cwd=self.root,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(0.5)
+            self.assertIsNone(proc.poll(), "takeover did not wait for the record lock")
+            rec = self.record("b1-a")
+            rec["rounds"] = 7
+            (state / "b1-a.json").write_text(json.dumps(rec))
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+        stdout, stderr = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, (stdout, stderr))
+        self.assertEqual(json.loads(stdout)["repointed"], 1)
+        rec = self.record("b1-a")
+        self.assertEqual((rec["orch_pane"], rec["rounds"]), ("w3:p2", 7))
+
+    def test_takeover_skips_records_unreadable_after_listing(self):
+        self.named_meta("cart-rework", "w3:p1")
+        self.set_state(statuses={"w3:p2": "idle"})
+        state = Path(self.env["NAKAMA_STATE_DIR"])
+        (state / "b1-corrupt.json").write_text("{not json")
+        (state / "b1-good.json").write_text(json.dumps(
+            {"name": "b1-good", "session": "cart-rework", "orch_pane": "w3:p1"}))
+        loader = importlib.machinery.SourceFileLoader("nakama_takeover_skip", str(NAKAMA))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        nakama = importlib.util.module_from_spec(spec)
+        env = {**self.env, "HERDR_PANE_ID": "w3:p2"}
+        with mock.patch.dict(os.environ, env):
+            loader.exec_module(nakama)
+            nakama.STATE_DIR = state
+            original = nakama.readable_records
+
+            def listed():
+                return original() + [{"name": "b1-ghost", "session": "cart-rework",
+                                      "orch_pane": "w3:p1"}]
+
+            nakama.readable_records = listed
+            emitted = []
+
+            def fake_emit(obj, code=0):
+                emitted.append(obj)
+                raise SystemExit(code)
+
+            nakama.emit = fake_emit
+            with self.assertRaises(SystemExit):
+                nakama.cmd_takeover(SimpleNamespace(name="cart-rework"))
+        out = emitted[-1]
+        self.assertEqual((out["repointed"], out["skipped"]), (1, ["b1-ghost"]))
+        self.assertEqual(self.record("b1-good")["orch_pane"], "w3:p2")
+        self.assertEqual((state / "b1-corrupt.json").read_text(), "{not json")
 
     def test_takeover_binds_pane_and_repoints_records(self):
         token = {"agent": "pi", "kind": "path", "value": "/t/s.jsonl"}
