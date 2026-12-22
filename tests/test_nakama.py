@@ -2301,6 +2301,274 @@ class NakamaTest(unittest.TestCase):
         self.assertEqual((rc, out["status"]), (0, "fresh_primed"))
         self.assertEqual(self.record(rev["name"])["task_hash"], "sentinel")
 
+    def nakama_at(self, cwd, *args):
+        p = subprocess.run([sys.executable, str(NAKAMA), *args], capture_output=True, text=True,
+                           env=self.env, cwd=cwd)
+        return p.returncode, json.loads(p.stdout) if p.stdout.strip() else {}
+
+    def merge_setup(self, task, result="Status: succeeded\nNext: review\n## Done when\n1. met\n",
+                    branch="main", gate=True, review=True,
+                    review_result="Status: succeeded\nNext: merge\n## Done when\n1. met\n"):
+        """A gated (and reviewed) builder whose real worktree shares main's git common dir."""
+        self.wgit(self.root, "init", "-q", "-b", branch)
+        self.wgit(self.root, "commit", "-q", "--allow-empty", "-m", "root")
+        out = self.launch()
+        wt = Path(out["worktree"])
+        shutil.rmtree(wt)
+        self.wgit(self.root, "branch", out["branch"], branch)
+        self.wgit(self.root, "worktree", "add", "-q", str(wt), out["branch"])
+        Path(wt, "file.txt").write_text(f"v1 {out['name']}")
+        self.wgit(wt, "add", "file.txt")
+        self.wgit(wt, "commit", "-q", "-m", "work")
+        Path(out["dir"]).mkdir(parents=True, exist_ok=True)
+        Path(out["dir"], "task.md").write_text(task)
+        Path(out["dir"], "result.md").write_text(result)
+        rec_path = self.root / "records" / f"{out['name']}.json"
+        rec = json.loads(rec_path.read_text())
+        rec.update(prompted_at=time.time() - 10, base=branch)
+        rec_path.write_text(json.dumps(rec))
+        if gate:
+            rc, g = self.nakama("gate", out["name"])
+            self.assertEqual((rc, g["status"]), (0, "green"), g)
+        rev = None
+        if review:
+            rev = self.nakama("launch", "reviewer", "r", "--join", out["name"])[1]
+            self.task(rev)
+            self.set_state(status="idle", write_on_prompt={
+                "path": str(Path(rev["dir"], "result.md")), "text": review_result})
+            rc, p = self.nakama("prompt", rev["name"], "task.md")
+            self.assertEqual((rc, p["status"]), (0, "prompted"), p)
+            rc, w = self.nakama("wait", rev["name"], "--timeout", "5")
+            self.assertEqual((rc, w["status"]), (0, "succeeded"), w)
+        return out, rev
+
+    def assert_merge_refused(self, name, reason, into="main", **extra):
+        ref = self.wgit(self.root, "rev-parse", f"refs/heads/{into}")
+        rec_path = self.root / "records" / f"{name}.json"
+        before = rec_path.read_bytes()
+        rc, out = self.nakama("merge", name, "--into", into)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((out["status"], out["reason"]), ("refused", reason))
+        for key, value in extra.items():
+            self.assertEqual(out.get(key), value)
+        self.assertEqual(self.wgit(self.root, "rev-parse", f"refs/heads/{into}"), ref)
+        self.assertEqual(rec_path.read_bytes(), before)
+        return out
+
+    def test_merge_fast_forwards_gated_reviewed_head_and_returns_cleanup(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, rev = self.merge_setup(task)
+        head = self.wgit(builder["worktree"], "rev-parse", "HEAD")
+        rc, out = self.nakama("merge", builder["name"], "--into", "main")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((out["status"], out["head"], out["into"], out["waived"], out["cleanup"]),
+                         ("merged", head, "main", None, f"wt remove {builder['branch']} --yes"))
+        self.assertEqual(self.wgit(self.root, "rev-parse", "refs/heads/main"), head)
+        self.assertEqual(self.record(builder["name"])["merged"],
+                         {"into": "main", "head": head, "waived": None})
+
+    def test_merge_refuses_not_a_builder_gate_running_and_role_permission(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, rev = self.merge_setup(task)
+        rec_path = self.root / "records" / f"{builder['name']}.json"
+        rec = json.loads(rec_path.read_text())
+        rec["mode"] = "read"
+        rec_path.write_text(json.dumps(rec))
+        self.assert_merge_refused(builder["name"], "not_a_builder")
+        rec["mode"] = "write"
+        rec_path.write_text(json.dumps(rec))
+        lock = os.open(self.root / "records" / f"{builder['name']}.gate.lock", os.O_CREAT | os.O_RDWR)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            ref = self.wgit(self.root, "rev-parse", "refs/heads/main")
+            before = rec_path.read_bytes()
+            rc, out = self.nakama("merge", builder["name"], "--into", "main")
+            self.assertEqual((rc, out), (0, {"name": builder["name"], "status": "gate_running"}))
+            self.assertEqual(rec_path.read_bytes(), before)
+            self.assertEqual(self.wgit(self.root, "rev-parse", "refs/heads/main"), ref)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            os.close(lock)
+        rc, out = self.nakama("merge", builder["name"], "--into", "main",
+                              env={**self.env, "NAKAMA_AGENT": builder["name"]})
+        self.assertEqual(rc, 2, out)
+        self.assertIn("spawns", out["error"])
+
+    def test_merge_refuses_worktree_state_refusals(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+
+        def setup():
+            return self.merge_setup(task, gate=False, review=False)[0]
+
+        builder = setup()
+        shutil.rmtree(builder["worktree"])
+        self.assert_merge_refused(builder["name"], "no_worktree")
+
+        builder = setup()
+        rec_path = self.root / "records" / f"{builder['name']}.json"
+        rec = json.loads(rec_path.read_text())
+        rec["paused"] = True
+        rec_path.write_text(json.dumps(rec))
+        self.assert_merge_refused(builder["name"], "paused")
+
+        builder = setup()
+        self.set_state(status="idle", statuses={builder["name"]: "working"})
+        self.assert_merge_refused(builder["name"], "working")
+
+        self.set_state(status="idle")
+        builder = setup()
+        (Path(builder["worktree"]) / ".git").write_text("gitdir: /nonexistent\n")
+        self.assert_merge_refused(builder["name"], "git_failed")
+
+        builder = setup()
+        Path(builder["worktree"], "dirty.txt").write_text("x")
+        self.assert_merge_refused(builder["name"], "dirty")
+
+    def test_merge_refuses_not_gateable_branch_mismatch_wrong_repo_not_on_target(self):
+        bullet = "## Acceptance\n- true\n## Done when\n1. works\n"
+        builder, _ = self.merge_setup(bullet, gate=False, review=False)
+        self.assert_merge_refused(builder["name"], "not_gateable")
+
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, _ = self.merge_setup(task, gate=False, review=False)
+        wt = builder["worktree"]
+        self.wgit(wt, "checkout", "-q", "--detach", "HEAD")
+        main = self.wgit(self.root, "rev-parse", "refs/heads/main")
+        self.wgit(self.root, "update-ref", f"refs/heads/{builder['branch']}", main)
+        self.assert_merge_refused(builder["name"], "branch_mismatch")
+
+        builder, _ = self.merge_setup(task, gate=False, review=False)
+        other = self.root / "other-repo"
+        other.mkdir()
+        self.wgit(other, "init", "-q", "-b", "main")
+        self.wgit(other, "commit", "-q", "--allow-empty", "-m", "other")
+        other_ref = self.wgit(other, "rev-parse", "refs/heads/main")
+        rec_path = self.root / "records" / f"{builder['name']}.json"
+        before = rec_path.read_bytes()
+        rc, out = self.nakama_at(other, "merge", builder["name"], "--into", "main")
+        self.assertEqual((rc, out["status"], out["reason"]), (0, "refused", "wrong_repo"))
+        self.assertEqual(self.wgit(other, "rev-parse", "refs/heads/main"), other_ref)
+        self.assertEqual(rec_path.read_bytes(), before)
+
+        builder, _ = self.merge_setup(task, gate=False, review=False)
+        self.wgit(self.root, "checkout", "-q", "-b", "other")
+        self.assert_merge_refused(builder["name"], "not_on_target", command="git checkout main")
+
+    def test_merge_refuses_gate_states(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, _ = self.merge_setup(task, gate=False, review=False)
+        self.assert_merge_refused(builder["name"], "no_gate")
+
+        red_task = "## Acceptance\n```sh\nfalse\n```\n## Done when\n1. works\n"
+        builder, _ = self.merge_setup(red_task, gate=False, review=False)
+        rc, gate = self.nakama("gate", builder["name"])
+        self.assertEqual((rc, gate["status"]), (0, "red"), gate)
+        self.assert_merge_refused(builder["name"], "gate_red")
+
+        builder, _ = self.merge_setup(task, gate=True, review=False)
+        Path(builder["dir"], "task.md").write_text(task.replace("1. works", "1. works better"))
+        self.assert_merge_refused(builder["name"], "gate_stale")
+
+    def test_merge_refuses_review_in_flight_tampered_unsettled_and_not_reviewed(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, _ = self.merge_setup(task, gate=True, review=False)
+        rev = self.nakama("launch", "reviewer", "r", "--join", builder["name"])[1]
+        self.task(rev)
+        self.set_state(status="idle")
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((rc, out["status"]), (0, "prompted"))
+        self.assert_merge_refused(builder["name"], "review_in_flight", reviewers=[rev["name"]])
+
+        builder, _ = self.merge_setup(task, gate=True, review=False)
+        rev = self.nakama("launch", "reviewer", "r", "--join", builder["name"])[1]
+        self.task(rev)
+        self.set_state(status="idle", write_on_prompt=self.write_result(rev))
+        self.assertEqual(self.nakama("prompt", rev["name"], "task.md")[1]["status"], "prompted")
+        tracked = Path(builder["worktree"], "file.txt")
+        original = tracked.read_text()
+        tracked.write_text("v2")
+        self.assertEqual(self.nakama("wait", rev["name"], "--timeout", "5")[1]["status"], "tampered")
+        tracked.write_text(original)
+        self.assert_merge_refused(builder["name"], "tampered", reviewers=[rev["name"]])
+
+        builder, _ = self.merge_setup(task, gate=True, review=False)
+        rev = self.nakama("launch", "reviewer", "r", "--join", builder["name"])[1]
+        self.task(rev)
+        self.set_state(status="idle", write_on_prompt=self.write_result(rev))
+        self.assertEqual(self.nakama("prompt", rev["name"], "task.md")[1]["status"], "prompted")
+        self.assertEqual(self.nakama("teardown", rev["name"])[0], 0)
+        self.assert_merge_refused(builder["name"], "not_reviewed", unsettled=[rev["name"]])
+
+    def test_merge_not_met_refuses_without_waive_and_merges_with_reason(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. one\n2. two\n"
+        builder, rev = self.merge_setup(
+            task, result="Status: succeeded\nNext: review\n## Done when\n1. met\n2. met\n",
+            review_result="Status: succeeded\nNext: merge\n## Done when\n1. met\n2. not met\n")
+        head = self.wgit(builder["worktree"], "rev-parse", "HEAD")
+        self.assert_merge_refused(builder["name"], "not_met", items=[
+            {"n": 2, "text": "two", "reviewer": rev["name"]}])
+        rc, out = self.nakama("merge", builder["name"], "--into", "main", "--waive", "accepted risk")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((out["status"], out["head"], out["waived"]),
+                         ("merged", head, "accepted risk"))
+        self.assertEqual(self.record(builder["name"])["merged"],
+                         {"into": "main", "head": head, "waived": "accepted risk"})
+
+    def test_merge_refuses_commit_after_review_and_closed_reviewer_counts(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, rev = self.merge_setup(task)
+        self.wgit(builder["worktree"], "commit", "-q", "--allow-empty", "-m", "after review")
+        self.assert_merge_refused(builder["name"], "gate_stale")
+        rc, gate = self.nakama("gate", builder["name"])
+        self.assertEqual((rc, gate["status"]), (0, "green"), gate)
+        self.assert_merge_refused(builder["name"], "not_reviewed", unsettled=[])
+
+        builder, rev = self.merge_setup(task)
+        self.assertEqual(self.nakama("teardown", rev["name"])[0], 0)
+        self.assertTrue(self.record(rev["name"])["closed"])
+        head = self.wgit(builder["worktree"], "rev-parse", "HEAD")
+        rc, out = self.nakama("merge", builder["name"], "--into", "main")
+        self.assertEqual((rc, out["status"], out["head"]), (0, "merged", head))
+
+    def test_merge_recovers_interrupted_fast_forward_and_resets_failed_merge_started(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, _ = self.merge_setup(task)
+        head = self.wgit(builder["worktree"], "rev-parse", "HEAD")
+        rec_path = self.root / "records" / f"{builder['name']}.json"
+        rec = json.loads(rec_path.read_text())
+        rec["merge_started"] = {"into": "main", "head": head, "waived": None}
+        rec_path.write_text(json.dumps(rec))
+        self.wgit(self.root, "merge", "--ff-only", head)
+        rc, out = self.nakama("merge", builder["name"], "--into", "main")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((out["status"], out["recovered"], out["head"], out["into"], out["waived"],
+                          out["cleanup"]),
+                         ("merged", True, head, "main", None, f"wt remove {builder['branch']} --yes"))
+        self.assertEqual(self.record(builder["name"])["merged"],
+                         {"into": "main", "head": head, "waived": None})
+
+    def test_merge_failure_resets_merge_started(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, _ = self.merge_setup(task)
+        Path(self.root, "file.txt").write_text("untracked conflict")
+        ref = self.wgit(self.root, "rev-parse", "refs/heads/main")
+        rc, out = self.nakama("merge", builder["name"], "--into", "main")
+        self.assertEqual((rc, out["status"]), (0, "merge_failed"))
+        self.assertIn("untracked", out["stderr"])
+        self.assertEqual(self.wgit(self.root, "rev-parse", "refs/heads/main"), ref)
+        self.assertIsNone(self.record(builder["name"]).get("merge_started"))
+
+    def test_merge_refuses_nothing_to_merge_and_not_fast_forward(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, _ = self.merge_setup(task)
+        head = self.wgit(builder["worktree"], "rev-parse", "HEAD")
+        self.wgit(self.root, "merge", "--ff-only", head)
+        self.assert_merge_refused(builder["name"], "nothing_to_merge")
+
+        builder, _ = self.merge_setup(task)
+        self.wgit(self.root, "commit", "-q", "--allow-empty", "-m", "diverge")
+        self.assert_merge_refused(builder["name"], "not_fast_forward")
+
     def test_wait_reports_steps_from_trailers_and_result(self):
         out = self.stepped(["1/3", "2/3"])
         text = "Status: partial\nSteps: 2/3\n"

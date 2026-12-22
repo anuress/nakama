@@ -974,14 +974,54 @@ def gate_refusal(rec):
         return "git_failed"
     if status.stdout.strip():
         return "dirty"
-    gate = builder.get("gate")
+    return gate_check(builder.get("gate"), head.stdout.strip(), parsed["task_hash"])
+
+
+def gate_check(gate, head, task_hash):
+    """Reason a stored gate refuses this HEAD and task.md, or None when green and current."""
     if not isinstance(gate, dict):
         return "no_gate"
     if gate.get("status") != "green":
         return "gate_red"
-    if gate.get("head") != head.stdout.strip() or gate.get("task_hash") != parsed["task_hash"]:
+    if gate.get("head") != head or gate.get("task_hash") != task_hash:
         return "gate_stale"
     return None
+
+
+def joined_read_workers(builder_name):
+    return sorted((r for r in readable_records()
+                   if r.get("mode") == "read" and r.get("joined") == builder_name),
+                  key=lambda r: r["name"])
+
+
+def receipt_is_current(receipt, head, task_hash):
+    return (isinstance(receipt, dict) and bool(receipt.get("accepted"))
+            and receipt.get("status") == "succeeded"
+            and head is not None and receipt.get("reviewed_head") == head
+            and task_hash is not None and receipt.get("task_hash") == task_hash)
+
+
+def current_reviews(reviewers, head, task_hash):
+    """(reviewer record, receipt) pairs whose accepted receipt matches this HEAD and task.md."""
+    return [(r, r.get("receipt")) for r in reviewers
+            if receipt_is_current(r.get("receipt"), head, task_hash)]
+
+
+def receipt_complete(receipt, done_when):
+    marks = receipt.get("marks")
+    if not isinstance(marks, dict):
+        return False
+    return all(str(n) in marks for n, _text in done_when)
+
+
+def not_met_items(reviews, done_when):
+    items = []
+    for n, text in done_when:
+        for reviewer, receipt in reviews:
+            marks = receipt.get("marks")
+            if isinstance(marks, dict) and marks.get(str(n)) == "not met":
+                items.append({"n": n, "text": text, "reviewer": reviewer["name"]})
+    return items
 
 
 def reviewer_task_hash(rec):
@@ -1747,6 +1787,133 @@ def cmd_gate(a):
             "done_when": [{"n": item_n, "text": item_text} for item_n, item_text in done_when],
         })
         emit(out)
+    finally:
+        release_gate_lock(lock_fd)
+
+
+def cmd_merge(a):
+    check_parent_permission()
+    rec = load(a.name)
+    name = rec["name"]
+
+    def refused(reason, **extra):
+        emit({"name": name, "status": "refused", "reason": reason, **extra})
+
+    if rec.get("mode") != "write" or not rec.get("branch"):
+        refused("not_a_builder")
+    lock_fd = open_gate_lock(name)
+    if lock_fd is None:
+        emit({"name": name, "status": "gate_running"})
+    try:
+        rec = load(name)
+        branch = rec["branch"]
+        worktree = rec.get("worktree")
+        if not worktree or not Path(worktree).is_dir():
+            refused("no_worktree")
+        if rec.get("paused"):
+            refused("paused")
+        if not rec.get("closed") and agent_status(name) == "working":
+            refused("working")
+        status_before = worktree_status(worktree)
+        head_before = worktree_head(worktree)
+        if (status_before is None or status_before.returncode != 0
+                or head_before is None or head_before.returncode != 0):
+            refused("git_failed")
+        if status_before.stdout.strip():
+            refused("dirty")
+        head = head_before.stdout.strip()
+        adir = agent_dir(rec)
+        task_path = adir / "task.md"
+        try:
+            task_text = task_path.read_text()
+        except (OSError, ValueError):
+            refused("not_gateable")
+        parsed = parse_task(task_text)
+        if not parsed["commands"]:
+            refused("not_gateable")
+        branch_ref = f"refs/heads/{branch}"
+        branch_head = worktree_git(worktree, "rev-parse", "--verify", branch_ref)
+        if (branch_head is None or branch_head.returncode != 0
+                or branch_head.stdout.strip() != head):
+            refused("branch_mismatch")
+
+        def git_cwd(*args):
+            return worktree_git(None, *args)
+
+        cwd_common = git_cwd("rev-parse", "--path-format=absolute", "--git-common-dir")
+        wt_common = worktree_git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if (cwd_common is None or cwd_common.returncode != 0 or not cwd_common.stdout.strip()
+                or wt_common is None or wt_common.returncode != 0 or not wt_common.stdout.strip()
+                or Path(cwd_common.stdout.strip()).resolve() != Path(wt_common.stdout.strip()).resolve()):
+            refused("wrong_repo")
+        current_branch = git_cwd("symbolic-ref", "--short", "-q", "HEAD")
+        if current_branch is None or current_branch.returncode != 0 or current_branch.stdout.strip() != a.into:
+            refused("not_on_target", command=f"git checkout {a.into}")
+
+        target_ref = f"refs/heads/{a.into}"
+
+        def is_ancestor(ancestor, descendant):
+            p = git_cwd("merge-base", "--is-ancestor", ancestor, descendant)
+            return p is not None and p.returncode == 0
+
+        head_in_target = is_ancestor(head, target_ref)
+        started = rec.get("merge_started")
+        merged = rec.get("merged")
+        if (head_in_target and isinstance(started, dict)
+                and started.get("into") == a.into and started.get("head") == head
+                and not (isinstance(merged, dict) and merged.get("into") == a.into
+                         and merged.get("head") == head)):
+            waived = started.get("waived")
+            patch_record(name, merged={"into": a.into, "head": head, "waived": waived})
+            emit({"name": name, "status": "merged", "head": head, "into": a.into,
+                  "waived": waived, "cleanup": f"wt remove {branch} --yes", "recovered": True})
+        reason = gate_check(rec.get("gate"), head, parsed["task_hash"])
+        if reason:
+            refused(reason)
+
+        reviewers = joined_read_workers(name)
+        in_flight = [r["name"] for r in reviewers
+                     if not r.get("closed") and r.get("prompted_at") and not r.get("receipt")]
+        if in_flight:
+            refused("review_in_flight", reviewers=in_flight)
+        tampered = [r["name"] for r in reviewers
+                    if isinstance(r.get("receipt"), dict)
+                    and r["receipt"].get("status") == "tampered"
+                    and r["receipt"].get("reviewed_head") == head]
+        if tampered:
+            refused("tampered", reviewers=tampered)
+        done_when = parsed["done_when"]
+        current = current_reviews(reviewers, head, parsed["task_hash"])
+        if not any(receipt_complete(receipt, done_when) for _r, receipt in current):
+            unsettled = []
+            for r in reviewers:
+                if not r.get("prompted_at") or r.get("receipt"):
+                    continue
+                try:
+                    has_result = (agent_dir(r) / "result.md").is_file()
+                except (KeyError, TypeError, OSError):
+                    has_result = False
+                if has_result:
+                    unsettled.append(r["name"])
+            refused("not_reviewed", unsettled=unsettled)
+        items = not_met_items(current, done_when)
+        if items and a.waive is None:
+            refused("not_met", items=items)
+        waived = a.waive if items else None
+        if head_in_target:
+            refused("nothing_to_merge")
+        if not is_ancestor(target_ref, head):
+            refused("not_fast_forward")
+        patch_record(name, merge_started={"into": a.into, "head": head, "waived": waived})
+        result = git_cwd("merge", "--ff-only", head)
+        if result is None or result.returncode != 0:
+            patch_record(name, merge_started=None)
+            stderr = result.stderr.strip()[-500:] if result is not None else "git merge failed"
+            emit({"name": name, "status": "merge_failed", "head": head, "into": a.into,
+                  "stderr": stderr})
+        patch_record(name, merged={"into": a.into, "head": head, "waived": waived})
+        emit({"name": name, "status": "merged", "head": head, "into": a.into,
+              "waived": waived, "cleanup": f"wt remove {branch} --yes"})
     finally:
         release_gate_lock(lock_fd)
 
@@ -3295,6 +3462,12 @@ def main():
     s.add_argument("name", help="agent name")
     s.add_argument("--timeout", type=float, default=1800, metavar="SEC",
                    help="seconds per command before killing its process group (default: 1800)")
+    s = sub.add_parser("merge", help="fast-forward a target branch to a gated and reviewed builder commit",
+                       description="Fast-forward the checked-out target branch to a builder's HEAD only when that "
+                                   "exact commit has a green gate and a complete current review.")
+    s.add_argument("name", help="builder agent name")
+    s.add_argument("--into", required=True, metavar="BRANCH", help="target branch checked out in this checkout")
+    s.add_argument("--waive", metavar="REASON", help="merge despite current not met items, saving this reason")
     s = sub.add_parser("prompt", help="send a task or fix file to a worker",
                        description="Send 'Read .agent/<name>/<file> and do it. Write result.md with Status exactly one of succeeded, partial, failed, needs_input.' Returns busy while the agent is working.")
     s.add_argument("name", help="agent name")
@@ -3396,7 +3569,7 @@ def main():
                        description="Gitignored files new worktrees need (e.g. .env), copied in by 'wt step copy-ignored'.")
     s.add_argument("patterns", nargs="+", help="gitignore-style patterns")
     a = p.parse_args()
-    {"launch": cmd_launch, "space": cmd_space, "resume": cmd_resume, "prompt": cmd_prompt, "gate": cmd_gate, "wait": cmd_wait, "send": cmd_send, "inbox": cmd_inbox, "extend": cmd_extend,
+    {"launch": cmd_launch, "space": cmd_space, "resume": cmd_resume, "prompt": cmd_prompt, "gate": cmd_gate, "merge": cmd_merge, "wait": cmd_wait, "send": cmd_send, "inbox": cmd_inbox, "extend": cmd_extend,
      "pause": cmd_pause, "teardown": cmd_teardown, "list": cmd_list, "sweep": cmd_sweep, "roles": cmd_roles,
      "doctor": cmd_doctor, "init": cmd_init, "session": cmd_session, "takeover": cmd_takeover, "brief": cmd_brief,
      "note": cmd_note,
