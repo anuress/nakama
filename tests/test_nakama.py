@@ -1450,6 +1450,30 @@ class NakamaTest(unittest.TestCase):
         self.assertFalse(rec["receipt"].get("accepted"))
         self.assertNotIn("reviews", rec)
 
+    def test_git_state_detects_same_second_same_size_edit(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        self.wgit(repo, "init", "-q")
+        self.wgit(repo, "config", "core.trustctime", "false")
+        tracked = repo / "tracked.txt"
+        tracked.write_text("v1\n")
+        stamp = int(time.time()) - 10
+        os.utime(tracked, (stamp, stamp))
+        self.wgit(repo, "add", "tracked.txt")
+        self.wgit(repo, "commit", "-q", "-m", "v1")
+        os.utime(repo / ".git" / "index", (stamp, stamp))
+        loader = importlib.machinery.SourceFileLoader("nakama_git_state", str(NAKAMA))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        nakama = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            loader.exec_module(nakama)
+            first = nakama.git_state({"worktree": str(repo)})
+            tracked.write_text("v2\n")
+            os.utime(tracked, (stamp, stamp))
+            second = nakama.git_state({"worktree": str(repo)})
+        self.assertIsNotNone(first)
+        self.assertNotEqual(second["tree"], first["tree"])
+
     def test_wait_receipt_round_uses_round_at_prompt_not_settle(self):
         builder, rev = self.read_review()
         brec = self.record(builder["name"])

@@ -1051,7 +1051,8 @@ def git_state(rec):
     with tempfile.TemporaryDirectory(prefix="nakama-index-") as tmp:
         # A scratch copy of the index: add -A hashes every changed and untracked file's content without touching the real one.
         if Path(index).is_file():
-            shutil.copy(index, Path(tmp, "index"))
+            # copy2 keeps the index mtime: a newer scratch index would make git trust stale stat entries.
+            shutil.copy2(index, Path(tmp, "index"))
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp, "index"))}
         git("add", "-A", "--", ".", ":(exclude).agent", cwd=top, env=env)
         tree = git("write-tree", cwd=top, env=env)
