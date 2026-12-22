@@ -64,6 +64,7 @@ SESSION_PANE_KEY_RE = re.compile(r"^w[A-Za-z0-9]+_[A-Za-z0-9]+$")
 DONE_ITEM_RE = re.compile(
     r"^(?:[-*+][ \t]+)?(?:\*\*)?(\d+)\.(?:\*\*)?(?:[ \t]+(.*?))?[ \t]*(?:\*\*)?$")
 GATE_LOG_RE = re.compile(r"^gate-(\d+)\.log$")
+MARK_RE = re.compile(r"^(?:\*\*)?(not met|met)(?:\*\*)?(?=$|\s|[—–:-])", re.I)
 # The default session key of a Herdr app terminal (e.g. hc-t1-1794300123118): not a user session name.
 HC_SESSION_KEY_RE = re.compile(r"^hc-t[0-9a-z]+-[0-9]+$")
 # The default session key of a Rex block (rx- plus its UUIDv7, which already carries its creation time).
@@ -824,6 +825,20 @@ def done_when_items(text):
     return items
 
 
+def review_marks(text):
+    """{"<n>": "met" | "not met"} from result.md ## Done when lines; conflicting duplicates keep not met."""
+    marks = {}
+    for n, item_text in done_when_items(text):
+        match = MARK_RE.match(item_text)
+        if not match:
+            continue
+        key = str(n)
+        mark = match.group(1).lower()
+        if marks.get(key) != "not met":
+            marks[key] = mark
+    return marks
+
+
 def parse_task(text):
     commands, skipped = task_acceptance(text)
     done_when = done_when_items(text)
@@ -976,6 +991,13 @@ def reviewer_task_hash(rec):
         return None
     parsed = builder_task(builder)
     return parsed["task_hash"] if parsed and parsed["commands"] else None
+
+
+def result_text(rec):
+    try:
+        return (agent_dir(rec) / "result.md").read_text()
+    except (OSError, ValueError):
+        return ""
 
 
 def gate_tail(commands, outputs, limit=4000):
@@ -1721,6 +1743,23 @@ def cmd_gate(a):
         release_gate_lock(lock_fd)
 
 
+def accept_receipt(rec, status, marks):
+    prompted_at = rec.get("prompted_at")
+
+    def apply(stored):
+        if stored.get("prompted_at") != prompted_at:
+            return False
+        receipt = stored.get("receipt")
+        if not isinstance(receipt, dict) or receipt.get("accepted"):
+            return False
+        updated = {**receipt, "status": status, "marks": marks, "accepted": True}
+        stored["receipt"] = updated
+        stored.setdefault("reviews", []).append({**updated})
+        return True
+
+    update_record(rec["name"], apply)
+
+
 def settle_hook(rec, status, next_hop):
     """post-settle runs once per result.md version: the outcome is kept in the record under its mtime."""
     result = agent_dir(rec) / "result.md"
@@ -1754,6 +1793,7 @@ def cmd_wait(a):
     def settled_done(rec, status, next_hop, hint, done):
         extra = {}
         before = rec.get("git_before")
+        builder = joined_builder(rec)
         if before and rec["mode"] == "read":
             if not rec.get("receipt"):
                 # Taken once, at the first settled result: later checks would blame the worker for the builder's moves.
@@ -1762,6 +1802,11 @@ def cmd_wait(a):
                 bad = now is None or any(now[k] != before[k] for k in ("head", "stash", "tree"))
                 receipt = {"status": "tampered" if bad else status, "reviewed_head": before["head"],
                            "head_at_result": now and now["head"]}
+                if builder is not None:
+                    receipt.update({"marks": review_marks(result_text(rec)),
+                                    "task_hash": rec.get("task_hash"),
+                                    "round": builder.get("rounds", 0),
+                                    "at": time.time()})
                 rec["receipt"] = receipt
                 patch_record(rec["name"], receipt=receipt)
             if rec["receipt"]["status"] == "tampered":
@@ -1778,8 +1823,10 @@ def cmd_wait(a):
             if (info["reported"] and info["done"] is not None
                     and int(info["reported"].split("/", 1)[0]) != info["done"]):
                 extra.setdefault("warnings", []).append("steps_mismatch")
+        accepted = False
         if a.skip_hooks is not None:
             extra["hook_skipped"] = a.skip_hooks
+            accepted = True
         elif outcome := settle_hook(rec, status, next_hop):
             code, output = outcome
             if code == 1:
@@ -1787,6 +1834,12 @@ def cmd_wait(a):
             if code != 0:
                 extra.setdefault("warnings", []).append("hook_error")
                 extra["hook_output"] = output
+            accepted = True
+        else:
+            accepted = True
+        if (builder is not None and accepted and rec.get("receipt")
+                and rec["receipt"].get("status") != "tampered"):
+            accept_receipt(rec, status, review_marks(result_text(rec)))
         done(status, **extra)
 
     while True:

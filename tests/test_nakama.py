@@ -1322,6 +1322,172 @@ class NakamaTest(unittest.TestCase):
         self.set_state(status="idle", write_on_prompt=self.write_result(rev))
         self.assertEqual(self.settle(rev)["status"], "tampered")
 
+    def test_wait_receipt_holds_marks_from_done_when_lines(self):
+        builder, rev = self.read_review()
+        Path(rev["dir"], "result.md").write_text(
+            "Status: succeeded\nNext: merge\n## Done when\n"
+            "1. met — added\n"
+            "- 2. not met - missing\n"
+            "**3.** MET: done\n"
+            "- **4.** Not Met — nope\n"
+            "5. metrics added\n"
+            "6. met\n6. not met\n")
+        out = self.settle(rev)
+        self.assertEqual(out["status"], "succeeded")
+        rec = self.record(rev["name"])
+        self.assertEqual(rec["receipt"]["marks"], {
+            "1": "met", "2": "not met", "3": "met", "4": "not met", "6": "not met"})
+
+    def test_wait_receipt_accepts_and_appends_review_for_joined_builder(self):
+        builder, rev = self.read_review()
+        brec = self.record(builder["name"])
+        brec["rounds"] = 2
+        (self.root / "records" / f"{builder['name']}.json").write_text(json.dumps(brec))
+        rrec = self.record(rev["name"])
+        rrec["task_hash"] = "abc"
+        (self.root / "records" / f"{rev['name']}.json").write_text(json.dumps(rrec))
+        Path(rev["dir"], "result.md").write_text(
+            "Status: succeeded\nNext: merge\n## Done when\n1. met\n")
+        before = time.time()
+        self.settle(rev)
+        rec = self.record(rev["name"])
+        receipt = rec["receipt"]
+        self.assertTrue(receipt["accepted"])
+        self.assertEqual(receipt["marks"], {"1": "met"})
+        self.assertEqual(receipt["task_hash"], "abc")
+        self.assertEqual(receipt["round"], 2)
+        self.assertIsInstance(receipt["at"], float)
+        self.assertGreaterEqual(receipt["at"], before)
+        self.assertEqual(rec["reviews"], [receipt])
+        self.settle(rev)
+        self.assertEqual(len(self.record(rev["name"])["reviews"]), 1)
+
+    def test_reprompt_keeps_earlier_reviews_with_their_marks(self):
+        builder, rev = self.read_review()
+        Path(rev["dir"], "result.md").write_text(
+            "Status: succeeded\nNext: merge\n## Done when\n1. met\n")
+        self.settle(rev)
+        first = self.record(rev["name"])["reviews"][0]
+        self.set_state(status="idle", write_on_prompt={
+            "path": self.result(rev),
+            "text": "Status: succeeded\nNext: merge\n## Done when\n1. not met\n"})
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((rc, out["status"]), (0, "prompted"))
+        self.settle(rev)
+        rec = self.record(rev["name"])
+        self.assertEqual(len(rec["reviews"]), 2)
+        self.assertEqual(rec["reviews"][0]["marks"], first["marks"])
+        self.assertEqual(rec["reviews"][0]["marks"], {"1": "met"})
+        self.assertEqual(rec["reviews"][1]["marks"], {"1": "not met"})
+
+    def test_resume_keeps_reviews_list(self):
+        builder, rev = self.read_review()
+        Path(rev["dir"], "result.md").write_text(
+            "Status: succeeded\nNext: merge\n## Done when\n1. met\n")
+        self.settle(rev)
+        self.set_state(status=None, write_on_prompt=self.write_result(rev))
+        rc, out = self.nakama("resume", rev["name"])
+        self.assertEqual((rc, out["status"]), (0, "fresh_primed"))
+        rec = self.record(rev["name"])
+        self.assertEqual(len(rec["reviews"]), 1)
+        self.assertIsNone(rec["receipt"])
+
+    def test_wait_gaps_is_not_accepted_and_rewrite_without_prompt_is_accepted(self):
+        builder, rev = self.read_review()
+        Path(rev["dir"], "result.md").write_text(
+            "Status: succeeded\nNext: merge\n## Done when\n1. met\n")
+        self.hook("post-settle", "echo gaps\nexit 1\n")
+        out = self.settle(rev)
+        self.assertEqual(out["status"], "gaps")
+        rec = self.record(rev["name"])
+        self.assertFalse(rec["receipt"].get("accepted"))
+        self.assertNotIn("reviews", rec)
+        time.sleep(0.01)
+        self.hook("post-settle", "exit 0\n")
+        Path(rev["dir"], "result.md").write_text(
+            "Status: partial\nNext: retry\n## Done when\n1. not met — missing\n")
+        out = self.settle(rev)
+        self.assertEqual(out["status"], "partial")
+        rec = self.record(rev["name"])
+        self.assertTrue(rec["receipt"]["accepted"])
+        self.assertEqual(rec["receipt"]["status"], "partial")
+        self.assertEqual(rec["receipt"]["marks"], {"1": "not met"})
+        self.assertEqual(len(rec["reviews"]), 1)
+
+    def test_wait_skip_hooks_and_hook_error_accept_receipt(self):
+        builder, rev = self.read_review()
+        self.hook("post-settle", "echo boom\nexit 2\n")
+        out = self.nakama("wait", rev["name"], "--timeout", "5", "--skip-hooks", "r")[1]
+        self.assertEqual(out["status"], "succeeded")
+        self.assertTrue(self.record(rev["name"])["receipt"]["accepted"])
+        builder2, rev2 = self.read_review()
+        out2 = self.settle(rev2)
+        self.assertEqual(out2["status"], "succeeded")
+        self.assertIn("hook_error", out2["warnings"])
+        self.assertTrue(self.record(rev2["name"])["receipt"]["accepted"])
+
+    def test_wait_tampered_receipt_is_never_accepted(self):
+        builder, rev = self.read_review()
+        Path(builder["worktree"], "oops.txt").write_text("x")
+        out = self.settle(rev)
+        self.assertEqual(out["status"], "tampered")
+        rec = self.record(rev["name"])
+        self.assertEqual(rec["receipt"]["status"], "tampered")
+        self.assertFalse(rec["receipt"].get("accepted"))
+        self.assertNotIn("reviews", rec)
+
+    def test_wait_receipt_of_unjoined_read_worker_is_unchanged(self):
+        rev = self.nakama("launch", "reviewer", "solo")[1]
+        wt = Path(rev["worktree"])
+        self.wgit(wt, "init", "-q")
+        Path(wt, "tracked.txt").write_text("v1")
+        self.wgit(wt, "add", "tracked.txt")
+        self.wgit(wt, "commit", "-q", "-m", "init")
+        self.task(rev)
+        self.set_state(status="idle", write_on_prompt=self.write_result(rev))
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((rc, out["status"]), (0, "prompted"))
+        out = self.settle(rev)
+        self.assertEqual(out["status"], "succeeded")
+        rec = self.record(rev["name"])
+        self.assertEqual(set(rec["receipt"]), {"status", "reviewed_head", "head_at_result"})
+        self.assertNotIn("reviews", rec)
+        self.assertNotIn("task_hash", rec)
+
+    def test_accept_receipt_ignores_re_prompted_record_and_is_idempotent(self):
+        builder, rev = self.read_review()
+        Path(rev["dir"], "result.md").write_text(
+            "Status: succeeded\nNext: merge\n## Done when\n1. met\n")
+        self.settle(rev)
+        state = Path(self.env["NAKAMA_STATE_DIR"])
+        loader = importlib.machinery.SourceFileLoader("nakama_accept_receipt", str(NAKAMA))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        nakama = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            loader.exec_module(nakama)
+            nakama.STATE_DIR = state
+            rec = self.record(rev["name"])
+            rec["receipt"].pop("accepted", None)
+            rec["reviews"] = []
+            path = state / f"{rev['name']}.json"
+            path.write_text(json.dumps(rec))
+            stale = dict(rec)
+            disk = dict(rec)
+            disk["prompted_at"] = rec["prompted_at"] + 100
+            path.write_text(json.dumps(disk))
+            nakama.accept_receipt(stale, "succeeded", {"1": "met"})
+            after = self.record(rev["name"])
+            self.assertFalse(after["receipt"].get("accepted"))
+            self.assertEqual(after["reviews"], [])
+            disk["prompted_at"] = rec["prompted_at"]
+            path.write_text(json.dumps(disk))
+            nakama.accept_receipt(stale, "succeeded", {"1": "met"})
+            once = self.record(rev["name"])
+            self.assertTrue(once["receipt"]["accepted"])
+            self.assertEqual(len(once["reviews"]), 1)
+            nakama.accept_receipt(stale, "succeeded", {"1": "met"})
+            self.assertEqual(len(self.record(rev["name"])["reviews"]), 1)
+
     def test_gate_runs_commands_and_writes_green_gate(self):
         task = ("## Goal\nx\n## Acceptance\n```sh\n# comment\n"
                 "echo one\n\necho two\n```\n## Done when\n1. works\n")
