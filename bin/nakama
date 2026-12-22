@@ -915,6 +915,69 @@ def worktree_head(worktree):
     return worktree_git(worktree, "rev-parse", "HEAD")
 
 
+def joined_builder(rec, need_branch=False):
+    """The readable write record a read worker is joined to, or None."""
+    if rec.get("mode") != "read" or not rec.get("joined"):
+        return None
+    builder = next((r for r in readable_records() if r["name"] == rec["joined"]), None)
+    if not builder or builder.get("mode") != "write":
+        return None
+    if need_branch and not builder.get("branch"):
+        return None
+    return builder
+
+
+def builder_task(builder):
+    """parse_task of the builder's task.md, or None when it cannot be read."""
+    try:
+        return parse_task((agent_dir(builder) / "task.md").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def gate_refusal(rec):
+    """Reason a read worker's joined gateable builder refuses a review prompt, or None."""
+    builder = joined_builder(rec, need_branch=True)
+    if builder is None:
+        return None
+    worktree = builder.get("worktree")
+    worktree_missing = not worktree or not Path(worktree).is_dir()
+    parsed = None if worktree_missing else builder_task(builder)
+    if not (parsed and parsed["commands"]):
+        # A missing worktree hides task.md; a stored gate proves the builder was gateable.
+        if not (worktree_missing and builder.get("gate")):
+            return None
+    if builder.get("paused"):
+        return "builder_paused"
+    if not builder.get("closed") and agent_status(builder["name"]) == "working":
+        return "builder_working"
+    if worktree_missing:
+        return "git_failed"
+    status = worktree_status(worktree)
+    head = worktree_head(worktree)
+    if status is None or status.returncode != 0 or head is None or head.returncode != 0:
+        return "git_failed"
+    if status.stdout.strip():
+        return "dirty"
+    gate = builder.get("gate")
+    if not isinstance(gate, dict):
+        return "no_gate"
+    if gate.get("status") != "green":
+        return "gate_red"
+    if gate.get("head") != head.stdout.strip() or gate.get("task_hash") != parsed["task_hash"]:
+        return "gate_stale"
+    return None
+
+
+def reviewer_task_hash(rec):
+    """The joined builder's current task_hash when gateable, else None."""
+    builder = joined_builder(rec)
+    if builder is None:
+        return None
+    parsed = builder_task(builder)
+    return parsed["task_hash"] if parsed and parsed["commands"] else None
+
+
 def gate_tail(commands, outputs, limit=4000):
     failing = [(c, out) for c, out in zip(commands, outputs) if c["exit"] != 0]
     if not failing:
@@ -1237,7 +1300,7 @@ def cmd_launch(a):
     rec = {
         "name": name, "role": a.role, "kind": kind, "model": model,
         "mode": meta["mode"], "pane": None, "tab": None, "layout": a.layout,
-        "direction": a.direction, "worktree": worktree, "branch": branch, "base": base,
+        "direction": a.direction, "worktree": worktree, "branch": branch, "base": base, "joined": a.join,
         "budget_min": a.budget or meta["budget"], "extended_min": 0, "prompted_at": None,
         "nudged_at": None, "screen_sig": None, "screen_changed_at": None,
         "rounds": 0, "closed": False, "orch_pane": launcher_orch_pane(),
@@ -1463,6 +1526,13 @@ def prompt_worker(rec, a):
     if agent_status(rec["name"]) == "working":
         emit({"name": rec["name"], "status": "busy", "rounds": rec["rounds"]})
     hook_extra = {}
+    gate_skipped = getattr(a, "skip_gate", None)
+    if gate_skipped is not None:
+        hook_extra["gate_skipped"] = gate_skipped
+    elif not a.answer:
+        if reason := gate_refusal(rec):
+            emit({"name": rec["name"], "status": "gate_refused", "reason": reason,
+                  "builder": rec.get("joined")})
     if a.skip_hooks is not None:
         hook_extra["hook_skipped"] = a.skip_hooks
     elif outcome := run_hook("pre-prompt", rec, task, NAKAMA_HOOK_ANSWER="1" if a.answer else "0"):
@@ -1492,6 +1562,10 @@ def prompt_worker(rec, a):
         changes["rounds"] = rec["rounds"]
     if "hook_skipped" in hook_extra:
         changes["hook_skipped"] = hook_extra["hook_skipped"]
+    if "gate_skipped" in hook_extra:
+        changes["gate_skipped"] = hook_extra["gate_skipped"]
+    if rec.get("mode") == "read" and rec.get("joined") and not a.answer:
+        changes["task_hash"] = reviewer_task_hash(rec)
     patch_record(rec["name"], **changes)
     emit({"name": rec["name"], "status": "prompted", "file": str(rel), "rounds": rec["rounds"], **hook_extra})
 
@@ -3154,6 +3228,8 @@ def main():
     s.add_argument("file", help="task.md, or fix-N.md for a fix round (max 2)")
     s.add_argument("--answer", action="store_true", help="answer to needs_input; does not count as a round")
     s.add_argument("--skip-hooks", metavar="REASON", help="skip the pre-prompt hook; the reason is reported and saved")
+    s.add_argument("--skip-gate", metavar="REASON",
+                   help="skip the review gate precheck; the reason is reported and saved")
 
     s = sub.add_parser("wait", help="wait for one or more workers' results",
                        description="Return succeeded/partial/failed/needs_input/malformed (with a Status hint)/blocked/stalled/over_budget/message, "

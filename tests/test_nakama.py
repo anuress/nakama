@@ -1223,6 +1223,16 @@ class NakamaTest(unittest.TestCase):
         record.write_text(json.dumps(rec))
         return out
 
+    def joined_review(self, task, result="Status: succeeded\nNext: merge\n## Done when\n1. met\n", gate=True):
+        builder = self.gate_worker(task, result)
+        if gate:
+            rc, out = self.nakama("gate", builder["name"])
+            self.assertEqual((rc, out["status"]), (0, "green"), out)
+        rev = self.nakama("launch", "reviewer", "r", "--join", builder["name"])[1]
+        self.task(rev)
+        self.set_state(status="idle", write_on_prompt=self.write_result(rev))
+        return builder, rev
+
     def test_wait_receipt_is_fixed_at_first_settle(self):
         builder, rev = self.read_review()
         wt = builder["worktree"]
@@ -1883,6 +1893,145 @@ class NakamaTest(unittest.TestCase):
         self.assertEqual(self.record(out["name"])["base"], "develop")
         rev = self.nakama("launch", "reviewer", "r", "--join", out["name"])[1]
         self.assertIsNone(self.record(rev["name"]).get("base"))
+
+    def test_launch_stores_joined_and_none_without_join(self):
+        builder = self.launch()
+        self.assertIsNone(self.record(builder["name"])["joined"])
+        rev = self.nakama("launch", "reviewer", "r", "--join", builder["name"])[1]
+        self.assertEqual(self.record(rev["name"])["joined"], builder["name"])
+
+    def test_prompt_joined_reviewer_refuses_without_green_gate_and_sends_nothing(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, rev = self.joined_review(task, gate=False)
+        before = self.record(rev["name"])
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((rc, out), (0, {"name": rev["name"], "status": "gate_refused",
+                                         "reason": "no_gate", "builder": builder["name"]}))
+        self.assertEqual(self.prompt_calls(), [])
+        self.assertEqual(self.record(rev["name"]), before)
+
+    def test_prompt_joined_reviewer_skip_gate_sends_and_saves_reason(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, rev = self.joined_review(task, gate=False)
+        rc, out = self.nakama("prompt", rev["name"], "task.md", "--skip-gate", "urgent")
+        self.assertEqual((rc, out["status"]), (0, "prompted"))
+        self.assertEqual(out["gate_skipped"], "urgent")
+        self.assertEqual(self.record(rev["name"])["gate_skipped"], "urgent")
+        self.assertEqual(len(self.prompt_calls()), 1)
+
+    def test_prompt_joined_reviewer_with_green_gate_is_prompted(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, rev = self.joined_review(task)
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((rc, out["status"]), (0, "prompted"))
+        self.assertEqual(len(self.prompt_calls()), 1)
+
+    def test_prompt_joined_reviewer_of_bullet_acceptance_builder_is_prompted(self):
+        task = "## Acceptance\n- true\n## Done when\n1. works\n"
+        builder, rev = self.joined_review(task, gate=False)
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((rc, out["status"]), (0, "prompted"))
+        self.assertEqual(len(self.prompt_calls()), 1)
+
+    def test_prompt_joined_reviewer_gate_stale_after_command_or_done_when_edit(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, rev = self.joined_review(task)
+        task_path = Path(builder["dir"], "task.md")
+        task_path.write_text(task.replace("true", "false"))
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((out["status"], out["reason"]), ("gate_refused", "gate_stale"))
+        self.assertEqual(self.prompt_calls(), [])
+        task_path.write_text(task)
+        rc, gate = self.nakama("gate", builder["name"])
+        self.assertEqual(gate["status"], "green")
+        task_path.write_text(task.replace("1. works", "1. works better"))
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((out["status"], out["reason"]), ("gate_refused", "gate_stale"))
+        self.assertEqual(self.prompt_calls(), [])
+
+    def test_prompt_joined_reviewer_refuses_working_or_paused_builder(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, rev = self.joined_review(task)
+        self.set_state(status="idle", statuses={builder["name"]: "working"})
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((out["status"], out["reason"], out["builder"]),
+                         ("gate_refused", "builder_working", builder["name"]))
+        self.assertEqual(self.prompt_calls(), [])
+        rec = self.record(builder["name"])
+        rec["paused"] = True
+        (self.root / "records" / f"{builder['name']}.json").write_text(json.dumps(rec))
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((out["status"], out["reason"]), ("gate_refused", "builder_paused"))
+        self.assertEqual(self.prompt_calls(), [])
+
+    def test_prompt_joined_reviewer_refuses_dirty_worktree(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, rev = self.joined_review(task)
+        Path(builder["worktree"], "tracked.txt").write_text("changed")
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((out["status"], out["reason"]), ("gate_refused", "dirty"))
+        self.assertEqual(self.prompt_calls(), [])
+
+    def test_prompt_joined_reviewer_refuses_when_builder_worktree_git_fails_or_is_gone(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, rev = self.joined_review(task)
+        git_dir = Path(builder["worktree"], ".git")
+        backup = Path(str(git_dir) + ".bak")
+        git_dir.rename(backup)
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((out["status"], out["reason"]), ("gate_refused", "git_failed"))
+        backup.rename(git_dir)
+        rec = self.record(builder["name"])
+        rec["worktree"] = str(self.root / "missing-worktree")
+        (self.root / "records" / f"{builder['name']}.json").write_text(json.dumps(rec))
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((out["status"], out["reason"]), ("gate_refused", "git_failed"))
+        self.assertEqual(self.prompt_calls(), [])
+
+    def test_prompt_joined_reviewer_refuses_red_gate(self):
+        task = "## Acceptance\n```sh\nfalse\n```\n## Done when\n1. works\n"
+        builder = self.gate_worker(task)
+        rc, gate = self.nakama("gate", builder["name"])
+        self.assertEqual(gate["status"], "red")
+        rev = self.nakama("launch", "reviewer", "r", "--join", builder["name"])[1]
+        self.task(rev)
+        self.set_state(status="idle", write_on_prompt=self.write_result(rev))
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((out["status"], out["reason"]), ("gate_refused", "gate_red"))
+        self.assertEqual(self.prompt_calls(), [])
+
+    def test_prompt_joined_reviewer_saves_builder_task_hash(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, rev = self.joined_review(task)
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((rc, out["status"]), (0, "prompted"))
+        expected = self.record(builder["name"])["gate"]["task_hash"]
+        self.assertEqual(self.record(rev["name"])["task_hash"], expected)
+
+    def test_prompt_joined_reviewer_saves_none_task_hash_when_builder_not_gateable(self):
+        builder, rev = self.joined_review("## Acceptance\n- true\n", gate=False)
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((rc, out["status"]), (0, "prompted"))
+        rec = self.record(rev["name"])
+        self.assertIn("task_hash", rec)
+        self.assertIsNone(rec["task_hash"])
+
+    def test_prompt_answer_skips_gate_check_and_answer_and_resume_keep_task_hash(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, rev = self.joined_review(task, gate=False)
+        rc, out = self.nakama("prompt", rev["name"], "task.md", "--answer")
+        self.assertEqual((rc, out["status"]), (0, "prompted"))
+        rec = self.record(rev["name"])
+        rec["task_hash"] = "sentinel"
+        (self.root / "records" / f"{rev['name']}.json").write_text(json.dumps(rec))
+        self.set_state(status="idle", write_on_prompt=self.write_result(rev))
+        rc, out = self.nakama("prompt", rev["name"], "task.md", "--answer")
+        self.assertEqual((rc, out["status"]), (0, "prompted"))
+        self.assertEqual(self.record(rev["name"])["task_hash"], "sentinel")
+        self.set_state(status=None, write_on_prompt=self.write_result(rev))
+        rc, out = self.nakama("resume", rev["name"])
+        self.assertEqual((rc, out["status"]), (0, "fresh_primed"))
+        self.assertEqual(self.record(rev["name"])["task_hash"], "sentinel")
 
     def test_wait_reports_steps_from_trailers_and_result(self):
         out = self.stepped(["1/3", "2/3"])
