@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -60,6 +61,9 @@ SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 SESSION_ABOUT_MAX = 200
 # What session_key() turns a herdr pane id (w3:p1) into: a name like that would share a legacy run's inbox.
 SESSION_PANE_KEY_RE = re.compile(r"^w[A-Za-z0-9]+_[A-Za-z0-9]+$")
+DONE_ITEM_RE = re.compile(
+    r"^(?:[-*+][ \t]+)?(?:\*\*)?(\d+)\.(?:\*\*)?(?:[ \t]+(.*?))?[ \t]*(?:\*\*)?$")
+GATE_LOG_RE = re.compile(r"^gate-(\d+)\.log$")
 # The default session key of a Herdr app terminal (e.g. hc-t1-1794300123118): not a user session name.
 HC_SESSION_KEY_RE = re.compile(r"^hc-t[0-9a-z]+-[0-9]+$")
 # The default session key of a Rex block (rx- plus its UUIDv7, which already carries its creation time).
@@ -311,6 +315,27 @@ def update_record(name, fn):
 def patch_record(name, **changes):
     """Read-modify-write only the given fields, so a long-running waiter cannot clobber a concurrent update."""
     update_record(name, lambda rec: rec.update(changes))
+
+
+def open_gate_lock(name):
+    """Non-blocking exclusive flock on the worker's gate lock: fd when acquired, None when it is held."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(STATE_DIR / f"{name}.gate.lock", os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def release_gate_lock(fd):
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def records():
@@ -737,6 +762,82 @@ def task_steps(rec):
     return count
 
 
+def task_section(text, heading):
+    """Lines of the '## <heading>' section: until the next '## ' heading, a '---' line or EOF."""
+    lines = text.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.rstrip() == f"## {heading}"), None)
+    if start is None:
+        return []
+    out = []
+    for line in lines[start + 1:]:
+        if line.startswith("## ") or line.strip() == "---":
+            break
+        out.append(line)
+    return out
+
+
+def task_acceptance(text):
+    """Runnable commands and '# worker: ' commands from the first ```sh block in ## Acceptance."""
+    lines = text.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.rstrip() == "## Acceptance"), None)
+    if start is None:
+        return [], []
+    block = None
+    i = start + 1
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("## ") or line.strip() == "---":
+            break
+        if line.strip() == "```sh":
+            block = []
+            i += 1
+            while i < len(lines):
+                if lines[i].strip() == "```":
+                    break
+                block.append(lines[i])
+                i += 1
+            if i >= len(lines):
+                return [], []
+            break
+        i += 1
+    if block is None:
+        return [], []
+    commands, skipped = [], []
+    for raw in block:
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("# worker: "):
+            skipped.append(line[len("# worker: "):])
+        elif not line.startswith("#"):
+            commands.append(line)
+    return commands, skipped
+
+
+def done_when_items(text):
+    """(number, text) pairs from the numbered lines in the '## Done when' section."""
+    items = []
+    for line in task_section(text, "Done when"):
+        match = DONE_ITEM_RE.match(line.strip())
+        if match:
+            items.append((int(match.group(1)), (match.group(2) or "").strip()))
+    return items
+
+
+def parse_task(text):
+    commands, skipped = task_acceptance(text)
+    done_when = done_when_items(text)
+    payload = {
+        "commands": commands,
+        "worker": skipped,
+        "done_when": [{"n": n, "text": item_text} for n, item_text in done_when],
+    }
+    task_hash = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return {"commands": commands, "skipped": skipped, "done_when": done_when,
+            "task_hash": task_hash}
+
+
 def steps_done(rec):
     if not rec.get("base") or not rec.get("worktree"):
         return None
@@ -777,6 +878,55 @@ def worktree_dirty(rec):
     except OSError:
         return False
     return result.returncode == 0 and bool(result.stdout)
+
+
+def checkout_status(path):
+    try:
+        result = run(["git", "--no-optional-locks", "status", "--porcelain"], cwd=path, check=False)
+    except OSError:
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def main_checkout_info():
+    try:
+        top = run(["git", "rev-parse", "--show-toplevel"], check=False)
+    except OSError:
+        return None
+    if top.returncode != 0 or not top.stdout.strip():
+        return None
+    path = top.stdout.strip()
+    return {"path": path, "status": checkout_status(path)}
+
+
+def worktree_git(worktree, *args):
+    try:
+        return run(["git", *args], cwd=worktree, check=False)
+    except OSError:
+        return None
+
+
+def worktree_status(worktree):
+    return worktree_git(worktree, "--no-optional-locks", "status", "--porcelain", "--", ".",
+                        ":(exclude).agent")
+
+
+def worktree_head(worktree):
+    return worktree_git(worktree, "rev-parse", "HEAD")
+
+
+def gate_tail(commands, outputs, limit=4000):
+    failing = [(c, out) for c, out in zip(commands, outputs) if c["exit"] != 0]
+    if not failing:
+        return ""
+    budget = max(1, (limit - (len(failing) - 1)) // len(failing))
+    parts = []
+    for c, out in failing:
+        prefix = f"$ {c['cmd']}\n"
+        room = budget - len(prefix)
+        body = out[-room:] if room > 0 else ""
+        parts.append((prefix + body)[:budget])
+    return "\n".join(parts)[:limit]
 
 
 def progress_note(rec, dirty=True):
@@ -1092,6 +1242,7 @@ def cmd_launch(a):
         "nudged_at": None, "screen_sig": None, "screen_changed_at": None,
         "rounds": 0, "closed": False, "orch_pane": launcher_orch_pane(),
         "session": launcher_session(),
+        "main_checkout": main_checkout_info() if branch else None,
     }
     agent_dir(rec).mkdir(parents=True, exist_ok=True)
     refresh_session_agent(rec["session"])
@@ -1317,6 +1468,156 @@ def cmd_prompt(a):
         changes["hook_skipped"] = hook_extra["hook_skipped"]
     patch_record(rec["name"], **changes)
     emit({"name": rec["name"], "status": "prompted", "file": str(rel), "rounds": rec["rounds"], **hook_extra})
+
+
+def cmd_gate(a):
+    check_parent_permission()
+    rec = load(a.name)
+    name = rec["name"]
+
+    def refused(reason):
+        emit({"name": name, "status": "refused", "reason": reason})
+
+    if rec.get("mode") != "write" or not rec.get("branch"):
+        refused("not_a_builder")
+    lock_fd = open_gate_lock(name)
+    if lock_fd is None:
+        emit({"name": name, "status": "gate_running"})
+    try:
+        worktree = rec.get("worktree")
+        if not worktree or not Path(worktree).is_dir():
+            refused("no_worktree")
+        if rec.get("paused"):
+            refused("paused")
+        if not rec.get("closed") and agent_status(name) == "working":
+            refused("working")
+        status_before = worktree_status(worktree)
+        head_before = worktree_head(worktree)
+        if (status_before is None or status_before.returncode != 0
+                or head_before is None or head_before.returncode != 0):
+            refused("git_failed")
+        if status_before.stdout.strip():
+            refused("dirty")
+        head = head_before.stdout.strip()
+        result_status, _, _ = fresh_result(rec)
+        if result_status != "succeeded":
+            refused("no_result")
+        adir = agent_dir(rec)
+        task_path = adir / "task.md"
+        if not task_path.is_file():
+            refused("no_commands")
+        try:
+            task_text = task_path.read_text()
+        except (OSError, ValueError):
+            refused("no_commands")
+        parsed = parse_task(task_text)
+        if not parsed["commands"]:
+            refused("no_commands")
+        n = max((int(m.group(1)) for p in adir.glob("gate-*.log")
+                 if (m := GATE_LOG_RE.match(p.name))), default=0) + 1
+        log_path = adir / f"gate-{n}.log"
+        outputs = []
+        commands_out = []
+        log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o644)
+        try:
+            os.write(log_fd, f"HEAD {head}\n".encode())
+            for cmd in parsed["commands"]:
+                os.write(log_fd, f"$ {cmd}\n".encode())
+                start_offset = os.fstat(log_fd).st_size
+                started = time.monotonic()
+                proc = subprocess.Popen(
+                    ["bash", "-c", cmd], cwd=worktree, stdin=subprocess.DEVNULL,
+                    stdout=log_fd, stderr=subprocess.STDOUT, start_new_session=True)
+                try:
+                    proc.wait(timeout=a.timeout)
+                    exit_code = proc.returncode
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+                    exit_code = 124
+                except KeyboardInterrupt:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+                    raise
+                elapsed = time.monotonic() - started
+                end_offset = os.fstat(log_fd).st_size
+                os.write(log_fd, f"exit {exit_code} ({elapsed:.2f}s)\n".encode())
+                outputs.append((start_offset, end_offset))
+                commands_out.append({"cmd": cmd, "exit": exit_code, "seconds": round(elapsed, 3)})
+        finally:
+            os.close(log_fd)
+        status_after = worktree_status(worktree)
+        head_after = worktree_head(worktree)
+        tree_changed = (status_after is None or status_after.returncode != 0
+                        or bool(status_after.stdout.strip())
+                        or head_after is None or head_after.returncode != 0
+                        or head_after.stdout.strip() != head)
+        reasons = []
+        if any(c["exit"] != 0 for c in commands_out):
+            reasons.append("command_failed")
+        done_when = parsed["done_when"]
+        if not done_when:
+            reasons.append("no_done_when")
+        evidence = set()
+        result_path = adir / "result.md"
+        if result_path.is_file():
+            try:
+                evidence = {item_n for item_n, item_text in done_when_items(result_path.read_text())
+                            if item_text}
+            except (OSError, ValueError):
+                evidence = set()
+        missing = []
+        seen = set()
+        for item_n, _item_text in done_when:
+            if item_n not in evidence and item_n not in seen:
+                missing.append(item_n)
+                seen.add(item_n)
+        if missing:
+            reasons.append("missing_evidence")
+        if tree_changed:
+            reasons.append("tree_changed")
+        status = "red" if reasons else "green"
+        out = {
+            "name": name,
+            "status": status,
+            "head": head,
+            "log": str(log_path),
+            "commands": commands_out,
+            "skipped": parsed["skipped"],
+            "reasons": reasons,
+            "missing_done_when": missing,
+            "warnings": [],
+        }
+        if status == "red":
+            log_bytes = log_path.read_bytes()
+            outputs_text = [log_bytes[start:end].decode("utf-8", errors="replace")
+                            for start, end in outputs]
+            out["tail"] = gate_tail(commands_out, outputs_text)
+        stored_main = rec.get("main_checkout")
+        if isinstance(stored_main, dict) and stored_main.get("path"):
+            current_status = checkout_status(stored_main["path"])
+            if current_status != stored_main.get("status"):
+                out["warnings"].append("main_checkout_changed")
+                out["main_checkout_status"] = current_status
+        patch_record(name, gate={
+            "n": n,
+            "status": status,
+            "head": head,
+            "log": str(log_path),
+            "skipped": parsed["skipped"],
+            "missing_done_when": missing,
+            "task_hash": parsed["task_hash"],
+            "done_when": [{"n": item_n, "text": item_text} for item_n, item_text in done_when],
+        })
+        emit(out)
+    finally:
+        release_gate_lock(lock_fd)
 
 
 def settle_hook(rec, status, next_hop):
@@ -2814,6 +3115,12 @@ def main():
     s = sub.add_parser("resume", help="restart a worker on its existing worktree and re-prime it")
     s.add_argument("name", help="agent name")
 
+    s = sub.add_parser("gate", help="run a builder's task.md Acceptance block in its worktree",
+                       description="Run the fenced commands in task.md ## Acceptance in the worker's worktree, "
+                                   "write gate-N.log and store the result on its record.")
+    s.add_argument("name", help="agent name")
+    s.add_argument("--timeout", type=float, default=1800, metavar="SEC",
+                   help="seconds per command before killing its process group (default: 1800)")
     s = sub.add_parser("prompt", help="send a task or fix file to a worker",
                        description="Send 'Read .agent/<name>/<file> and do it. Write result.md with Status exactly one of succeeded, partial, failed, needs_input.' Returns busy while the agent is working.")
     s.add_argument("name", help="agent name")
@@ -2913,7 +3220,7 @@ def main():
                        description="Gitignored files new worktrees need (e.g. .env), copied in by 'wt step copy-ignored'.")
     s.add_argument("patterns", nargs="+", help="gitignore-style patterns")
     a = p.parse_args()
-    {"launch": cmd_launch, "space": cmd_space, "resume": cmd_resume, "prompt": cmd_prompt, "wait": cmd_wait, "send": cmd_send, "inbox": cmd_inbox, "extend": cmd_extend,
+    {"launch": cmd_launch, "space": cmd_space, "resume": cmd_resume, "prompt": cmd_prompt, "gate": cmd_gate, "wait": cmd_wait, "send": cmd_send, "inbox": cmd_inbox, "extend": cmd_extend,
      "pause": cmd_pause, "teardown": cmd_teardown, "list": cmd_list, "sweep": cmd_sweep, "roles": cmd_roles,
      "doctor": cmd_doctor, "init": cmd_init, "session": cmd_session, "takeover": cmd_takeover, "brief": cmd_brief,
      "note": cmd_note,

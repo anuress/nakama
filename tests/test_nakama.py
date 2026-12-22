@@ -1208,6 +1208,21 @@ class NakamaTest(unittest.TestCase):
     def record(self, name):
         return json.loads((self.root / "records" / f"{name}.json").read_text())
 
+    def gate_worker(self, task, result="Status: succeeded\nNext: review\n## Done when\n1. met\n"):
+        out = self.launch()
+        wt = Path(out["worktree"])
+        self.wgit(wt, "init", "-q")
+        Path(wt, "tracked.txt").write_text("v1")
+        self.wgit(wt, "add", "tracked.txt")
+        self.wgit(wt, "commit", "-q", "-m", "init")
+        Path(out["dir"], "task.md").write_text(task)
+        Path(out["dir"], "result.md").write_text(result)
+        record = self.root / "records" / f"{out['name']}.json"
+        rec = json.loads(record.read_text())
+        rec["prompted_at"] = time.time() - 10
+        record.write_text(json.dumps(rec))
+        return out
+
     def test_wait_receipt_is_fixed_at_first_settle(self):
         builder, rev = self.read_review()
         wt = builder["worktree"]
@@ -1296,6 +1311,307 @@ class NakamaTest(unittest.TestCase):
         self.assertEqual(self.nakama("resume", rev["name"])[1]["status"], "fresh_primed")
         self.set_state(status="idle", write_on_prompt=self.write_result(rev))
         self.assertEqual(self.settle(rev)["status"], "tampered")
+
+    def test_gate_runs_commands_and_writes_green_gate(self):
+        task = ("## Goal\nx\n## Acceptance\n```sh\n# comment\n"
+                "echo one\n\necho two\n```\n## Done when\n1. works\n")
+        out = self.gate_worker(task)
+        head = self.wgit(out["worktree"], "rev-parse", "HEAD")
+        rc, gate = self.nakama("gate", out["name"])
+        self.assertEqual(rc, 0, gate)
+        self.assertEqual((gate["status"], gate["head"], gate["reasons"]), ("green", head, []))
+        self.assertEqual([c["cmd"] for c in gate["commands"]], ["echo one", "echo two"])
+        self.assertEqual([c["exit"] for c in gate["commands"]], [0, 0])
+        self.assertTrue(all(isinstance(c["seconds"], float) for c in gate["commands"]))
+        self.assertEqual((gate["skipped"], gate["missing_done_when"], gate["warnings"]), ([], [], []))
+        self.assertNotIn("tail", gate)
+        log_path = Path(gate["log"])
+        self.assertEqual(log_path, Path(out["dir"], "gate-1.log"))
+        log = log_path.read_text()
+        self.assertTrue(log.startswith(f"HEAD {head}\n"))
+        self.assertIn("$ echo one\n", log)
+        self.assertIn("exit 0 (", log)
+        rec = self.record(out["name"])["gate"]
+        self.assertEqual((rec["n"], rec["status"], rec["head"], rec["log"]),
+                         (1, "green", head, str(log_path)))
+        self.assertEqual(rec["done_when"], [{"n": 1, "text": "works"}])
+        self.assertRegex(rec["task_hash"], r"^[0-9a-f]{64}$")
+        rc, second = self.nakama("gate", out["name"])
+        self.assertEqual((rc, Path(second["log"]).name), (0, "gate-2.log"))
+        self.assertEqual(self.record(out["name"])["gate"]["n"], 2)
+
+    def test_gate_failing_command_is_red_runs_later_commands_and_has_tail(self):
+        marker = self.root / "after.marker"
+        task = ("## Acceptance\n```sh\n"
+                "echo first\n"
+                "echo boom >&2; exit 3\n"
+                f"touch {shlex.quote(str(marker))}\n"
+                "```\n## Done when\n1. works\n")
+        out = self.gate_worker(task)
+        rc, gate = self.nakama("gate", out["name"])
+        self.assertEqual(rc, 0, gate)
+        self.assertEqual(gate["status"], "red")
+        self.assertIn("command_failed", gate["reasons"])
+        self.assertEqual([c["exit"] for c in gate["commands"]], [0, 3, 0])
+        self.assertTrue(marker.exists())
+        self.assertIn("$ echo boom >&2; exit 3", gate["tail"])
+        self.assertIn("boom", gate["tail"])
+        self.assertLessEqual(len(gate["tail"]), 4000)
+        self.assertEqual(self.record(out["name"])["gate"]["status"], "red")
+
+    def test_gate_missing_evidence_is_red_and_names_number(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. one\n2. two\n"
+        result = "Status: succeeded\nNext: review\n## Done when\n1. met\n2.\n"
+        out = self.gate_worker(task, result)
+        rc, gate = self.nakama("gate", out["name"])
+        self.assertEqual(rc, 0, gate)
+        self.assertEqual(gate["status"], "red")
+        self.assertEqual(gate["reasons"], ["missing_evidence"])
+        self.assertEqual(gate["missing_done_when"], [2])
+        self.assertEqual(self.record(out["name"])["gate"]["missing_done_when"], [2])
+
+    def test_gate_no_done_when_is_red(self):
+        out = self.gate_worker("## Acceptance\n```sh\ntrue\n```\n", "Status: succeeded\n")
+        rc, gate = self.nakama("gate", out["name"])
+        self.assertEqual((rc, gate["status"]), (0, "red"))
+        self.assertEqual(gate["reasons"], ["no_done_when"])
+        self.assertEqual(gate["missing_done_when"], [])
+
+    def test_gate_refusals_do_not_run_commands_write_log_or_change_gate(self):
+        def task_for(marker):
+            return (f"## Acceptance\n```sh\ntouch {shlex.quote(str(marker))}\n```\n"
+                    "## Done when\n1. works\n")
+
+        def assert_refused(out, reason, marker):
+            record_path = self.root / "records" / f"{out['name']}.json"
+            rec = json.loads(record_path.read_text())
+            sentinel = {"n": 99, "status": "green", "head": "old"}
+            rec["gate"] = sentinel
+            record_path.write_text(json.dumps(rec))
+            dir_path = Path(out["dir"])
+            logs_before = sorted(p.name for p in dir_path.glob("gate-*.log")) if dir_path.is_dir() else []
+            rc, res = self.nakama("gate", out["name"])
+            self.assertEqual(rc, 0, res)
+            self.assertEqual(res, {"name": out["name"], "status": "refused", "reason": reason})
+            self.assertEqual(json.loads(record_path.read_text())["gate"], sentinel)
+            logs_after = sorted(p.name for p in dir_path.glob("gate-*.log")) if dir_path.is_dir() else []
+            self.assertEqual(logs_after, logs_before)
+            self.assertFalse(marker.exists(), f"{reason} ran a command")
+
+        marker = self.root / "ran.marker"
+        out = self.gate_worker(task_for(marker))
+        rec_path = self.root / "records" / f"{out['name']}.json"
+        rec = json.loads(rec_path.read_text())
+        rec["mode"] = "read"
+        rec_path.write_text(json.dumps(rec))
+        assert_refused(out, "not_a_builder", marker)
+
+        out = self.gate_worker(task_for(marker))
+        shutil.rmtree(out["worktree"])
+        assert_refused(out, "no_worktree", marker)
+
+        self.set_state(status="working")
+        out = self.gate_worker(task_for(marker))
+        rec_path = self.root / "records" / f"{out['name']}.json"
+        rec = json.loads(rec_path.read_text())
+        rec["paused"] = True
+        rec_path.write_text(json.dumps(rec))
+        assert_refused(out, "paused", marker)
+
+        out = self.gate_worker(task_for(marker))
+        assert_refused(out, "working", marker)
+
+        self.set_state(status="idle")
+        out = self.gate_worker(task_for(marker))
+        shutil.rmtree(Path(out["worktree"]) / ".git")
+        assert_refused(out, "git_failed", marker)
+
+        out = self.gate_worker(task_for(marker))
+        Path(out["worktree"], "tracked.txt").write_text("changed")
+        assert_refused(out, "dirty", marker)
+
+        out = self.gate_worker(task_for(marker))
+        Path(out["dir"], "result.md").unlink()
+        assert_refused(out, "no_result", marker)
+
+        out = self.gate_worker("## Acceptance\n- true\n## Done when\n1. works\n")
+        assert_refused(out, "no_commands", marker)
+        Path(out["dir"], "task.md").unlink()
+        assert_refused(out, "no_commands", marker)
+
+    def test_gate_tree_changed_on_tracked_edit_or_head_move(self):
+        out = self.gate_worker("## Acceptance\n```sh\necho changed > tracked.txt\n```\n## Done when\n1. works\n")
+        rc, gate = self.nakama("gate", out["name"])
+        self.assertEqual((rc, gate["status"]), (0, "red"))
+        self.assertEqual(gate["reasons"], ["tree_changed"])
+
+        task = ("## Acceptance\n```sh\n"
+                "git -c user.name=t -c user.email=t@t commit --allow-empty -m moved\n"
+                "```\n## Done when\n1. works\n")
+        out = self.gate_worker(task)
+        head = self.wgit(out["worktree"], "rev-parse", "HEAD")
+        rc, gate = self.nakama("gate", out["name"])
+        self.assertEqual((rc, gate["status"]), (0, "red"))
+        self.assertIn("tree_changed", gate["reasons"])
+        self.assertEqual(gate["head"], head)
+        self.assertNotEqual(self.wgit(out["worktree"], "rev-parse", "HEAD"), head)
+
+    def test_gate_timeout_kills_process_group_and_records_124(self):
+        pid_file = self.root / "child.pid"
+        marker = self.root / "after-timeout.marker"
+        task = ("## Acceptance\n```sh\n"
+                f"sleep 5 & echo $! > {shlex.quote(str(pid_file))}; wait\n"
+                f"touch {shlex.quote(str(marker))}\n"
+                "```\n## Done when\n1. works\n")
+        out = self.gate_worker(task)
+        started = time.monotonic()
+        rc, gate = self.nakama("gate", out["name"], "--timeout", "0.2")
+        self.assertEqual(rc, 0, gate)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(gate["status"], "red")
+        self.assertIn("command_failed", gate["reasons"])
+        self.assertEqual([c["exit"] for c in gate["commands"]], [124, 0])
+        self.assertTrue(marker.exists())
+        pid = int(pid_file.read_text().strip())
+        deadline = time.monotonic() + 2
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        self.assertFalse(alive, f"child process {pid} survived the timeout")
+        self.assertIn("exit 124 (", Path(gate["log"]).read_text())
+
+    def test_gate_closed_builder_skips_terminal_check_and_can_be_gated(self):
+        out = self.gate_worker("## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n")
+        self.nakama("teardown", out["name"])
+        self.set_state(status="working")
+        before = sum(1 for c in self.calls() if c[1:3] == ["agent", "get"])
+        rc, gate = self.nakama("gate", out["name"])
+        self.assertEqual((rc, gate["status"]), (0, "green"))
+        self.assertEqual(sum(1 for c in self.calls() if c[1:3] == ["agent", "get"]), before)
+
+    def test_gate_ctrl_c_kills_group_and_stores_no_gate(self):
+        pid_file = self.root / "ctrl-c.pid"
+        task = ("## Acceptance\n```sh\n"
+                f"sleep 5 & echo $! > {shlex.quote(str(pid_file))}; wait\n"
+                "```\n## Done when\n1. works\n")
+        out = self.gate_worker(task)
+        proc = subprocess.Popen(
+            [sys.executable, str(NAKAMA), "gate", out["name"]],
+            env=self.env, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if pid_file.exists() and pid_file.read_text().strip():
+                break
+            time.sleep(0.02)
+        self.assertTrue(pid_file.exists() and pid_file.read_text().strip())
+        pid = int(pid_file.read_text().strip())
+        proc.send_signal(signal.SIGINT)
+        proc.communicate(timeout=10)
+        self.assertNotIn("gate", self.record(out["name"]))
+        deadline = time.monotonic() + 2
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        self.assertFalse(alive, f"child process {pid} survived Ctrl-C")
+
+    def test_gate_lists_worker_commands_as_skipped_and_does_not_run_them(self):
+        worker_marker = self.root / "worker.marker"
+        gate_marker = self.root / "gate.marker"
+        task = ("## Acceptance\n```sh\n"
+                "# a comment\n"
+                f"# worker: touch {shlex.quote(str(worker_marker))}\n"
+                f"touch {shlex.quote(str(gate_marker))}\n"
+                "```\n## Done when\n1. works\n")
+        out = self.gate_worker(task)
+        rc, gate = self.nakama("gate", out["name"])
+        self.assertEqual((rc, gate["status"]), (0, "green"))
+        self.assertEqual(gate["skipped"], [f"touch {shlex.quote(str(worker_marker))}"])
+        self.assertEqual([c["cmd"] for c in gate["commands"]],
+                         [f"touch {shlex.quote(str(gate_marker))}"])
+        self.assertTrue(gate_marker.exists())
+        self.assertFalse(worker_marker.exists())
+        self.assertNotIn("worker.marker", Path(gate["log"]).read_text())
+
+    def test_gate_requires_parent_role_with_spawns(self):
+        out = self.gate_worker("## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n")
+        rc, res = self.nakama("gate", out["name"], env={**self.env, "NAKAMA_AGENT": out["name"]})
+        self.assertEqual(rc, 2, res)
+        self.assertIn("spawns", res["error"])
+        self.assertIsNone(self.record(out["name"]).get("gate"))
+
+    def test_gate_parses_first_sh_block_done_when_shapes_and_task_hash(self):
+        task = ("## Goal\nx\n## Acceptance\n- outside ignored\n"
+                "```sh\n# comment\n"
+                "echo one\n"
+                "## not a heading inside block\n"
+                "# worker: echo worker\n"
+                "echo two\n"
+                "```\n"
+                "```sh\necho third\n```\n"
+                "## Done when\n"
+                "- **1.** first item\n"
+                "**2. second item**\n"
+                "3. third item\n")
+        result = ("Status: succeeded\nNext: review\n## Done when\n"
+                  "1. met\n- 2. met\n**3.** met\n")
+        out = self.gate_worker(task, result)
+        rc, gate = self.nakama("gate", out["name"])
+        self.assertEqual((rc, gate["status"]), (0, "green"))
+        self.assertEqual([c["cmd"] for c in gate["commands"]], ["echo one", "echo two"])
+        self.assertEqual(gate["skipped"], ["echo worker"])
+        rec = self.record(out["name"])["gate"]
+        self.assertEqual(rec["done_when"], [
+            {"n": 1, "text": "first item"},
+            {"n": 2, "text": "second item"},
+            {"n": 3, "text": "third item"}])
+        first_hash = rec["task_hash"]
+        Path(out["dir"], "task.md").write_text(task.replace("third item", "third item changed"))
+        rc, gate = self.nakama("gate", out["name"])
+        self.assertEqual((rc, gate["status"]), (0, "green"))
+        self.assertNotEqual(self.record(out["name"])["gate"]["task_hash"], first_hash)
+
+    def test_gate_ignores_section_end_markers_inside_block(self):
+        marker = self.root / "after-dash.marker"
+        task = ("## Acceptance\n```sh\n"
+                "## heading inside block\n"
+                "---\n"
+                f"touch {shlex.quote(str(marker))}\n"
+                "```\n## Done when\n1. works\n")
+        out = self.gate_worker(task)
+        rc, gate = self.nakama("gate", out["name"])
+        self.assertEqual(rc, 0, gate)
+        self.assertEqual([c["cmd"] for c in gate["commands"]],
+                         ["---", f"touch {shlex.quote(str(marker))}"])
+        self.assertTrue(marker.exists())
+        self.assertEqual(gate["reasons"], ["command_failed"])
+
+    def test_launch_stores_main_checkout_and_gate_warns_when_it_changes(self):
+        outside = self.launch()
+        self.assertIsNone(self.record(outside["name"])["main_checkout"])
+        self.wgit(self.root, "init", "-q", "-b", "main")
+        Path(self.root, ".gitignore").write_text("*\n")
+        Path(self.root, "main.txt").write_text("v1")
+        self.wgit(self.root, "add", "-f", ".gitignore", "main.txt")
+        self.wgit(self.root, "commit", "-q", "-m", "root")
+        out = self.gate_worker("## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n")
+        top = self.wgit(self.root, "rev-parse", "--show-toplevel")
+        self.assertEqual(self.record(out["name"])["main_checkout"], {"path": top, "status": ""})
+        Path(self.root, "main.txt").write_text("v2")
+        rc, gate = self.nakama("gate", out["name"])
+        self.assertEqual((rc, gate["status"]), (0, "green"))
+        self.assertIn("main_checkout_changed", gate["warnings"])
+        self.assertIn("main.txt", gate["main_checkout_status"])
+        self.assertEqual(self.record(out["name"])["gate"]["status"], "green")
 
     def test_wait_returns_fresh_result_status(self):
         out = self.launch()
