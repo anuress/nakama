@@ -1367,7 +1367,7 @@ def cmd_resume(a):
         if fd is None:
             emit({"name": rec["name"], "status": "gate_running"})
         try:
-            resume_worker(rec)
+            resume_worker(load(rec["name"]))
         finally:
             release_gate_lock(fd)
     else:
@@ -1449,7 +1449,7 @@ def cmd_prompt(a):
         if fd is None:
             emit({"name": rec["name"], "status": "gate_running"})
         try:
-            prompt_worker(rec, a)
+            prompt_worker(load(rec["name"]), a)
         finally:
             release_gate_lock(fd)
     else:
@@ -1510,6 +1510,7 @@ def cmd_gate(a):
     if lock_fd is None:
         emit({"name": name, "status": "gate_running"})
     try:
+        rec = load(name)
         worktree = rec.get("worktree")
         if not worktree or not Path(worktree).is_dir():
             refused("no_worktree")

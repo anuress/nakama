@@ -1579,6 +1579,111 @@ class NakamaTest(unittest.TestCase):
         self.assertEqual(gate["status"], "green")
         self.assertEqual(self.record(out["name"])["gate"]["status"], "green")
 
+    def test_gate_reloads_record_after_gate_lock(self):
+        marker = self.root / "should-not-run.marker"
+        task = (f"## Acceptance\n```sh\ntouch {shlex.quote(str(marker))}\n```\n"
+                "## Done when\n1. works\n")
+        out = self.gate_worker(task)
+        state = Path(self.env["NAKAMA_STATE_DIR"])
+        loader = importlib.machinery.SourceFileLoader("nakama_gate_reload", str(NAKAMA))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        nakama = importlib.util.module_from_spec(spec)
+        emitted = []
+
+        def fake_emit(obj, code=0):
+            emitted.append(obj)
+            raise SystemExit(code)
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            loader.exec_module(nakama)
+            nakama.STATE_DIR = state
+            nakama.emit = fake_emit
+            real_open = nakama.open_gate_lock
+
+            def open_and_age(name):
+                rec = json.loads((state / f"{name}.json").read_text())
+                rec["prompted_at"] = time.time() + 100
+                (state / f"{name}.json").write_text(json.dumps(rec))
+                return real_open(name)
+
+            nakama.open_gate_lock = open_and_age
+            with self.assertRaises(SystemExit):
+                nakama.cmd_gate(SimpleNamespace(name=out["name"], timeout=5))
+        self.assertEqual(emitted[-1], {"name": out["name"], "status": "refused",
+                                       "reason": "no_result"})
+        self.assertFalse(marker.exists())
+        self.assertEqual(list(Path(out["dir"]).glob("gate-*.log")), [])
+        self.assertNotIn("gate", self.record(out["name"]))
+
+    def test_prompt_reloads_record_after_gate_lock(self):
+        out = self.launch()
+        self.task(out, "fix-1.md")
+        state = Path(self.env["NAKAMA_STATE_DIR"])
+        loader = importlib.machinery.SourceFileLoader("nakama_prompt_reload", str(NAKAMA))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        nakama = importlib.util.module_from_spec(spec)
+        emitted = []
+
+        def fake_emit(obj, code=0):
+            emitted.append(obj)
+            raise SystemExit(code)
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            loader.exec_module(nakama)
+            nakama.STATE_DIR = state
+            nakama.emit = fake_emit
+            real_open = nakama.open_gate_lock
+
+            def open_and_limit(name):
+                rec = json.loads((state / f"{name}.json").read_text())
+                rec["rounds"] = nakama.MAX_ROUNDS
+                (state / f"{name}.json").write_text(json.dumps(rec))
+                return real_open(name)
+
+            nakama.open_gate_lock = open_and_limit
+            before = len([c for c in self.calls() if c[1:3] == ["agent", "prompt"]])
+            with self.assertRaises(SystemExit):
+                nakama.cmd_prompt(SimpleNamespace(name=out["name"], file="fix-1.md",
+                                                  answer=False, skip_hooks=None))
+            after = len([c for c in self.calls() if c[1:3] == ["agent", "prompt"]])
+        self.assertEqual(emitted[-1], {"name": out["name"], "status": "round_limit",
+                                       "rounds": nakama.MAX_ROUNDS})
+        self.assertEqual(after, before)
+        self.assertEqual(self.record(out["name"])["rounds"], nakama.MAX_ROUNDS)
+
+    def test_resume_reloads_record_after_gate_lock(self):
+        out = self.launch()
+        self.task(out)
+        state = Path(self.env["NAKAMA_STATE_DIR"])
+        loader = importlib.machinery.SourceFileLoader("nakama_resume_reload", str(NAKAMA))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        nakama = importlib.util.module_from_spec(spec)
+        emitted = []
+
+        def fake_emit(obj, code=0):
+            emitted.append(obj)
+            raise SystemExit(code)
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            loader.exec_module(nakama)
+            nakama.STATE_DIR = state
+            nakama.emit = fake_emit
+            real_open = nakama.open_gate_lock
+
+            def open_and_prime(name):
+                rec = json.loads((state / f"{name}.json").read_text())
+                rec["prompted_at"] = time.time()
+                (state / f"{name}.json").write_text(json.dumps(rec))
+                return real_open(name)
+
+            nakama.open_gate_lock = open_and_prime
+            before = len([c for c in self.calls() if c[1:3] == ["agent", "prompt"]])
+            with self.assertRaises(SystemExit):
+                nakama.cmd_resume(SimpleNamespace(name=out["name"]))
+            after = len([c for c in self.calls() if c[1:3] == ["agent", "prompt"]])
+        self.assertEqual(emitted[-1], {"name": out["name"], "status": "already_live"})
+        self.assertEqual(after, before)
+
     def test_gate_requires_parent_role_with_spawns(self):
         out = self.gate_worker("## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n")
         rc, res = self.nakama("gate", out["name"], env={**self.env, "NAKAMA_AGENT": out["name"]})
