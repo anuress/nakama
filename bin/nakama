@@ -1362,6 +1362,19 @@ def cmd_resume(a):
     require_backend()
     check_parent_permission()
     rec = load(a.name)
+    if rec.get("mode") == "write" and rec.get("branch"):
+        fd = open_gate_lock(rec["name"])
+        if fd is None:
+            emit({"name": rec["name"], "status": "gate_running"})
+        try:
+            resume_worker(rec)
+        finally:
+            release_gate_lock(fd)
+    else:
+        resume_worker(rec)
+
+
+def resume_worker(rec):
     was_paused = rec.get("paused", False)
     was_forced = rec.get("paused_forced", False)
     worktree = Path(rec["worktree"])
@@ -1431,6 +1444,19 @@ def cmd_resume(a):
 
 def cmd_prompt(a):
     rec = load(a.name)
+    if rec.get("mode") == "write" and rec.get("branch"):
+        fd = open_gate_lock(rec["name"])
+        if fd is None:
+            emit({"name": rec["name"], "status": "gate_running"})
+        try:
+            prompt_worker(rec, a)
+        finally:
+            release_gate_lock(fd)
+    else:
+        prompt_worker(rec, a)
+
+
+def prompt_worker(rec, a):
     task = agent_dir(rec) / Path(a.file).name
     if not task.is_file():
         emit({"error": f"{task} does not exist"}, 2)

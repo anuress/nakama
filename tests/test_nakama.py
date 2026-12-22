@@ -1542,6 +1542,43 @@ class NakamaTest(unittest.TestCase):
         self.assertFalse(worker_marker.exists())
         self.assertNotIn("worker.marker", Path(gate["log"]).read_text())
 
+    def test_gate_lock_refuses_second_gate_prompt_and_resume_during_a_gate(self):
+        started = self.root / "gate.started"
+        release = self.root / "gate.release"
+        task = ("## Acceptance\n```sh\n"
+                f"touch {shlex.quote(str(started))}\n"
+                f"while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.05; done\n"
+                "```\n## Done when\n1. works\n")
+        out = self.gate_worker(task)
+        gate_proc = subprocess.Popen(
+            [sys.executable, str(NAKAMA), "gate", out["name"]],
+            env=self.env, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 10
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(started.exists(), "gate did not start its command")
+        try:
+            rc, second = self.nakama("gate", out["name"])
+            self.assertEqual((rc, second), (0, {"name": out["name"], "status": "gate_running"}))
+            record_path = self.root / "records" / f"{out['name']}.json"
+            before_record = record_path.read_bytes()
+            before_calls = len(self.calls())
+            rc, prompted = self.nakama("prompt", out["name"], "task.md")
+            self.assertEqual((rc, prompted), (0, {"name": out["name"], "status": "gate_running"}))
+            self.assertEqual(record_path.read_bytes(), before_record)
+            self.assertEqual(len(self.calls()), before_calls)
+            rc, resumed = self.nakama("resume", out["name"])
+            self.assertEqual((rc, resumed), (0, {"name": out["name"], "status": "gate_running"}))
+            self.assertEqual(record_path.read_bytes(), before_record)
+            self.assertEqual(len(self.calls()), before_calls)
+        finally:
+            release.touch()
+        stdout, stderr = gate_proc.communicate(timeout=10)
+        self.assertEqual(gate_proc.returncode, 0, (stdout, stderr))
+        gate = json.loads(stdout)
+        self.assertEqual(gate["status"], "green")
+        self.assertEqual(self.record(out["name"])["gate"]["status"], "green")
+
     def test_gate_requires_parent_role_with_spawns(self):
         out = self.gate_worker("## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n")
         rc, res = self.nakama("gate", out["name"], env={**self.env, "NAKAMA_AGENT": out["name"]})
