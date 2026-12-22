@@ -20,6 +20,17 @@ from unittest import mock
 REPO = Path(__file__).resolve().parent.parent
 NAKAMA = REPO / "bin" / "nakama"
 
+
+def task_baseline_for(text):
+    loader = importlib.machinery.SourceFileLoader("nakama_task_baseline_helper", str(NAKAMA))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    nakama = importlib.util.module_from_spec(spec)
+    loader.exec_module(nakama)
+    parsed = nakama.parse_task(text)
+    return {"task_hash": parsed["task_hash"], "commands": parsed["commands"],
+            "worker": parsed["skipped"],
+            "done_when": [{"n": n, "text": item_text} for n, item_text in parsed["done_when"]]}
+
 FAKE_HERDR = r'''#!/usr/bin/env python3
 import json, os, sys, time
 st_path = os.environ["FAKE_STATE"]
@@ -1213,7 +1224,7 @@ class NakamaTest(unittest.TestCase):
     def record(self, name):
         return json.loads((self.root / "records" / f"{name}.json").read_text())
 
-    def gate_worker(self, task, result="Status: succeeded\nNext: review\n## Done when\n1. met\n"):
+    def gate_worker(self, task, result="Status: succeeded\nNext: review\n## Done when\n1. met\n", baseline=True):
         out = self.launch()
         wt = Path(out["worktree"])
         self.wgit(wt, "init", "-q")
@@ -1225,8 +1236,26 @@ class NakamaTest(unittest.TestCase):
         record = self.root / "records" / f"{out['name']}.json"
         rec = json.loads(record.read_text())
         rec["prompted_at"] = time.time() - 10
+        if baseline:
+            rec["task_baseline"] = task_baseline_for(task)
         record.write_text(json.dumps(rec))
         return out
+
+    def assert_task_changed(self, original, edited, expected_changes, marker=None):
+        out = self.gate_worker(original)
+        record_path = self.root / "records" / f"{out['name']}.json"
+        rec = json.loads(record_path.read_text())
+        rec["gate"] = {"n": 99, "status": "green", "head": "old"}
+        record_path.write_text(json.dumps(rec))
+        before = record_path.read_bytes()
+        Path(out["dir"], "task.md").write_text(edited)
+        rc, res = self.nakama("gate", out["name"])
+        self.assertEqual((rc, res), (0, {"name": out["name"], "status": "refused",
+                                         "reason": "task_changed", "changes": expected_changes}))
+        self.assertEqual(record_path.read_bytes(), before)
+        self.assertEqual(list(Path(out["dir"]).glob("gate-*.log")), [])
+        if marker is not None:
+            self.assertFalse(marker.exists())
 
     def joined_review(self, task, result="Status: succeeded\nNext: merge\n## Done when\n1. met\n", gate=True):
         builder = self.gate_worker(task, result)
@@ -1996,9 +2025,228 @@ class NakamaTest(unittest.TestCase):
             {"n": 3, "text": "third item"}])
         first_hash = rec["task_hash"]
         Path(out["dir"], "task.md").write_text(task.replace("third item", "third item changed"))
-        rc, gate = self.nakama("gate", out["name"])
+        rc, gate = self.nakama("gate", out["name"], "--accept-task")
         self.assertEqual((rc, gate["status"]), (0, "green"))
         self.assertNotEqual(self.record(out["name"])["gate"]["task_hash"], first_hash)
+
+    def test_first_prompt_saves_task_baseline(self):
+        task = ("## Context\nfirst\n## Acceptance\n```sh\n# worker: echo worker\ntrue\n```\n"
+                "## Done when\n1. works\n2. second item\n")
+        out = self.launch()
+        Path(out["dir"], "task.md").write_text(task)
+        rc, res = self.nakama("prompt", out["name"], "task.md")
+        self.assertEqual((rc, res["status"]), (0, "prompted"), res)
+        baseline = self.record(out["name"])["task_baseline"]
+        self.assertEqual(baseline, task_baseline_for(task))
+        self.assertEqual(baseline["commands"], ["true"])
+        self.assertEqual(baseline["worker"], ["echo worker"])
+        self.assertEqual(baseline["done_when"], [{"n": 1, "text": "works"},
+                                                 {"n": 2, "text": "second item"}])
+        self.assertEqual(set(baseline), {"task_hash", "commands", "worker", "done_when"})
+
+    def test_first_resume_saves_task_baseline(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        out = self.launch()
+        Path(out["dir"], "task.md").write_text(task)
+        self.nakama("teardown", out["name"])
+        self.assertIsNone(self.record(out["name"])["prompted_at"])
+        rc, res = self.nakama("resume", out["name"])
+        self.assertEqual((rc, res["status"]), (0, "fresh_primed"), res)
+        self.assertEqual(self.record(out["name"])["task_baseline"], task_baseline_for(task))
+
+    def test_failed_first_prompt_resets_task_baseline(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        out = self.launch()
+        Path(out["dir"], "task.md").write_text(task)
+        self.set_state(status="idle", prompt_fail=[out["name"]])
+        rc, res = self.nakama("prompt", out["name"], "task.md")
+        self.assertEqual(rc, 1, res)
+        self.assertEqual(res["error"], "herdr agent prompt")
+        rec = self.record(out["name"])
+        self.assertIsNone(rec.get("task_baseline"))
+        self.assertIsNone(rec["prompted_at"])
+        self.set_state(status="idle")
+        rc, res = self.nakama("prompt", out["name"], "task.md")
+        self.assertEqual((rc, res["status"]), (0, "prompted"), res)
+        self.assertEqual(self.record(out["name"])["task_baseline"], task_baseline_for(task))
+
+    def test_failed_first_resume_resets_task_baseline(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        out = self.launch()
+        Path(out["dir"], "task.md").write_text(task)
+        self.nakama("teardown", out["name"])
+        self.set_state(status="idle", prompt_fail=[out["name"]])
+        rc, res = self.nakama("resume", out["name"])
+        self.assertEqual((rc, res["status"]), (1, "prompt_failed"))
+        rec = self.record(out["name"])
+        self.assertIsNone(rec.get("task_baseline"))
+        self.assertIsNone(rec["prompted_at"])
+        self.set_state(status="idle")
+        rc, res = self.nakama("resume", out["name"])
+        self.assertEqual((rc, res["status"]), (0, "fresh_primed"))
+        self.assertEqual(self.record(out["name"])["task_baseline"], task_baseline_for(task))
+
+    def test_first_prompt_without_readable_task_md_captures_no_baseline(self):
+        out = self.launch()
+        Path(out["dir"], "fix-1.md").write_text("fix\n")
+        rc, res = self.nakama("prompt", out["name"], "fix-1.md")
+        self.assertEqual((rc, res["status"]), (0, "prompted"), res)
+        self.assertIsNone(self.record(out["name"]).get("task_baseline"))
+
+    def test_later_prompts_and_resume_keep_first_baseline(self):
+        first = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        edited = "## Acceptance\n```sh\necho changed\n```\n## Done when\n1. works better\n"
+        out = self.launch()
+        task_path = Path(out["dir"], "task.md")
+        task_path.write_text(first)
+        rc, res = self.nakama("prompt", out["name"], "task.md")
+        self.assertEqual((rc, res["status"]), (0, "prompted"), res)
+        expected = task_baseline_for(first)
+        self.assertEqual(self.record(out["name"])["task_baseline"], expected)
+        task_path.write_text(edited)
+        Path(out["dir"], "fix-1.md").write_text("fix\n")
+        rc, res = self.nakama("prompt", out["name"], "fix-1.md")
+        self.assertEqual((rc, res["status"]), (0, "prompted"), res)
+        self.assertEqual(self.record(out["name"])["task_baseline"], expected)
+        rc, res = self.nakama("prompt", out["name"], "task.md")
+        self.assertEqual((rc, res["status"]), (0, "prompted"), res)
+        self.assertEqual(self.record(out["name"])["task_baseline"], expected)
+        rc, res = self.nakama("prompt", out["name"], "fix-1.md", "--answer")
+        self.assertEqual((rc, res["status"]), (0, "prompted"), res)
+        self.assertEqual(self.record(out["name"])["task_baseline"], expected)
+        self.nakama("teardown", out["name"])
+        rc, res = self.nakama("resume", out["name"])
+        self.assertEqual((rc, res["status"]), (0, "fresh_primed"), res)
+        self.assertEqual(self.record(out["name"])["task_baseline"], expected)
+
+    def test_older_prompted_record_gets_no_baseline_from_prompt_or_resume(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        out = self.launch()
+        Path(out["dir"], "task.md").write_text(task)
+        record_path = self.root / "records" / f"{out['name']}.json"
+        rec = json.loads(record_path.read_text())
+        rec["prompted_at"] = time.time() - 10
+        record_path.write_text(json.dumps(rec))
+        rc, res = self.nakama("prompt", out["name"], "task.md")
+        self.assertEqual((rc, res["status"]), (0, "prompted"), res)
+        self.assertIsNone(self.record(out["name"]).get("task_baseline"))
+        self.nakama("teardown", out["name"])
+        rc, res = self.nakama("resume", out["name"])
+        self.assertEqual((rc, res["status"]), (0, "fresh_primed"), res)
+        self.assertIsNone(self.record(out["name"]).get("task_baseline"))
+
+    def test_gate_older_record_without_baseline_warns_and_accept_task_saves_it(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        out = self.gate_worker(task, baseline=False)
+        rc, gate = self.nakama("gate", out["name"])
+        self.assertEqual((rc, gate["status"]), (0, "green"), gate)
+        self.assertEqual(gate["warnings"], ["no_task_baseline"])
+        self.assertIsNone(self.record(out["name"]).get("task_baseline"))
+        rc, gate = self.nakama("gate", out["name"], "--accept-task")
+        self.assertEqual((rc, gate["status"]), (0, "green"), gate)
+        self.assertEqual(gate["warnings"], [])
+        self.assertNotIn("changes", gate)
+        self.assertEqual(self.record(out["name"])["task_baseline"], task_baseline_for(task))
+
+    def test_gate_refuses_task_changed_when_commands_change(self):
+        marker = self.root / "ran.marker"
+        original = (f"## Acceptance\n```sh\ntouch {shlex.quote(str(marker))}\n```\n"
+                    "## Done when\n1. works\n")
+        edited = original.replace(f"touch {shlex.quote(str(marker))}",
+                                  f"touch {shlex.quote(str(marker))}; echo changed")
+        self.assert_task_changed(original, edited,
+                                 {"commands": {"before": [f"touch {shlex.quote(str(marker))}"],
+                                               "after": [f"touch {shlex.quote(str(marker))}; echo changed"]}},
+                                 marker=marker)
+
+    def test_gate_refuses_task_changed_when_worker_line_changes(self):
+        marker = self.root / "ran.marker"
+        original = (f"## Acceptance\n```sh\n# worker: echo one\n"
+                    f"touch {shlex.quote(str(marker))}\n```\n## Done when\n1. works\n")
+        edited = original.replace("# worker: echo one", "# worker: echo two")
+        self.assert_task_changed(original, edited,
+                                 {"worker": {"before": ["echo one"], "after": ["echo two"]}},
+                                 marker=marker)
+
+    def test_gate_refuses_task_changed_when_done_when_changes(self):
+        marker = self.root / "ran.marker"
+        original = (f"## Acceptance\n```sh\ntouch {shlex.quote(str(marker))}\n```\n"
+                    "## Done when\n1. works\n")
+        edited = original.replace("1. works", "1. works better")
+        self.assert_task_changed(original, edited,
+                                 {"done_when": {"before": [{"n": 1, "text": "works"}],
+                                                "after": [{"n": 1, "text": "works better"}]}},
+                                 marker=marker)
+
+    def test_gate_ignores_context_only_edit(self):
+        original = "## Context\none\n## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        edited = original.replace("## Context\none", "## Context\ntwo")
+        out = self.gate_worker(original)
+        Path(out["dir"], "task.md").write_text(edited)
+        rc, gate = self.nakama("gate", out["name"])
+        self.assertEqual((rc, gate["status"]), (0, "green"), gate)
+        self.assertEqual(gate["warnings"], [])
+        self.assertNotIn("changes", gate)
+
+    def test_gate_accept_task_saves_baseline_and_gates_new_task(self):
+        original = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        edited = "## Acceptance\n```sh\necho accepted\n```\n## Done when\n1. works\n"
+        out = self.gate_worker(original)
+        Path(out["dir"], "task.md").write_text(edited)
+        rc, res = self.nakama("gate", out["name"])
+        self.assertEqual((rc, res["status"], res["reason"]), (0, "refused", "task_changed"))
+        rc, gate = self.nakama("gate", out["name"], "--accept-task")
+        self.assertEqual((rc, gate["status"]), (0, "green"), gate)
+        self.assertEqual(gate["changes"], {"commands": {"before": ["true"], "after": ["echo accepted"]}})
+        self.assertEqual([c["cmd"] for c in gate["commands"]], ["echo accepted"])
+        rec = self.record(out["name"])
+        self.assertEqual(rec["task_baseline"], task_baseline_for(edited))
+        self.assertEqual(rec["gate"]["task_hash"], rec["task_baseline"]["task_hash"])
+
+    def test_gate_accept_task_is_kept_when_gate_is_red(self):
+        original = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        edited = "## Acceptance\n```sh\nfalse\n```\n## Done when\n1. works\n"
+        out = self.gate_worker(original)
+        Path(out["dir"], "task.md").write_text(edited)
+        rc, gate = self.nakama("gate", out["name"], "--accept-task")
+        self.assertEqual((rc, gate["status"]), (0, "red"), gate)
+        self.assertIn("command_failed", gate["reasons"])
+        self.assertEqual(gate["changes"], {"commands": {"before": ["true"], "after": ["false"]}})
+        rec = self.record(out["name"])
+        self.assertEqual(rec["task_baseline"], task_baseline_for(edited))
+        self.assertEqual(rec["gate"]["task_hash"], rec["task_baseline"]["task_hash"])
+
+    def test_gate_missing_task_stays_no_commands_with_accept_task(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        out = self.gate_worker(task)
+        Path(out["dir"], "task.md").unlink()
+        rc, res = self.nakama("gate", out["name"], "--accept-task")
+        self.assertEqual((rc, res), (0, {"name": out["name"], "status": "refused",
+                                         "reason": "no_commands"}))
+        self.assertEqual(self.record(out["name"])["task_baseline"], task_baseline_for(task))
+
+    def test_gate_accept_commandless_then_restore_old_task_is_refused_for_review(self):
+        task_a = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        task_b = "## Acceptance\n- true\n## Done when\n1. works\n"
+        builder = self.gate_worker(task_a)
+        rc, gate = self.nakama("gate", builder["name"])
+        self.assertEqual((rc, gate["status"]), (0, "green"), gate)
+        rev = self.nakama("launch", "reviewer", "r", "--join", builder["name"])[1]
+        self.task(rev)
+        task_path = Path(builder["dir"], "task.md")
+        task_path.write_text(task_b)
+        rc, res = self.nakama("gate", builder["name"], "--accept-task")
+        self.assertEqual((rc, res["status"], res["reason"]), (0, "refused", "no_commands"))
+        self.assertEqual(res["changes"], {"commands": {"before": ["true"], "after": []}})
+        rec = self.record(builder["name"])
+        self.assertEqual(rec["task_baseline"], task_baseline_for(task_b))
+        self.assertIsNone(rec["gate"])
+        task_path.write_text(task_a)
+        self.set_state(status="idle")
+        before = len(self.prompt_calls())
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((rc, out["status"], out["reason"]), (0, "gate_refused", "no_gate"))
+        self.assertEqual(len(self.prompt_calls()), before)
 
     def test_gate_ignores_section_end_markers_inside_block(self):
         marker = self.root / "after-dash.marker"
@@ -2215,6 +2463,42 @@ class NakamaTest(unittest.TestCase):
         task_path.write_text(task.replace("1. works", "1. works better"))
         rc, out = self.nakama("prompt", rev["name"], "task.md")
         self.assertEqual((out["status"], out["reason"]), ("gate_refused", "gate_stale"))
+        self.assertEqual(self.prompt_calls(), [])
+
+    def test_prompt_joined_reviewer_refuses_task_changed_after_checks_in_order(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder = self.gate_worker(task)
+        rc, gate = self.nakama("gate", builder["name"])
+        self.assertEqual((rc, gate["status"]), (0, "green"))
+        rev = self.nakama("launch", "reviewer", "r", "--join", builder["name"])[1]
+        self.task(rev)
+        Path(builder["dir"], "task.md").write_text("## Acceptance\n- true\n## Done when\n1. works\n")
+        self.set_state(status="idle")
+        record_path = self.root / "records" / f"{builder['name']}.json"
+        rec = self.record(builder["name"])
+        rec["paused"] = True
+        record_path.write_text(json.dumps(rec))
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((out["status"], out["reason"]), ("gate_refused", "builder_paused"))
+        rec["paused"] = False
+        record_path.write_text(json.dumps(rec))
+        self.set_state(status="idle", statuses={builder["name"]: "working"})
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((out["status"], out["reason"]), ("gate_refused", "builder_working"))
+        self.set_state(status="idle")
+        git_dir = Path(builder["worktree"], ".git")
+        backup = Path(str(git_dir) + ".bak")
+        git_dir.rename(backup)
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((out["status"], out["reason"]), ("gate_refused", "git_failed"))
+        backup.rename(git_dir)
+        Path(builder["worktree"], "tracked.txt").write_text("changed")
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((out["status"], out["reason"]), ("gate_refused", "dirty"))
+        Path(builder["worktree"], "tracked.txt").write_text("v1")
+        rc, out = self.nakama("prompt", rev["name"], "task.md")
+        self.assertEqual((rc, out["status"], out["reason"]), (0, "gate_refused", "task_changed"))
+        self.assertNotIn("changes", out)
         self.assertEqual(self.prompt_calls(), [])
 
     def test_prompt_joined_reviewer_refuses_working_or_paused_builder(self):

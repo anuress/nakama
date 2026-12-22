@@ -853,6 +853,16 @@ def parse_task(text):
             "task_hash": task_hash}
 
 
+def task_baseline(parsed):
+    """The stored record form of a parsed task.md: the parts task_hash covers."""
+    return {
+        "task_hash": parsed["task_hash"],
+        "commands": parsed["commands"],
+        "worker": parsed["skipped"],
+        "done_when": [{"n": n, "text": item_text} for n, item_text in parsed["done_when"]],
+    }
+
+
 def steps_done(rec):
     if not rec.get("base") or not rec.get("worktree"):
         return None
@@ -950,6 +960,16 @@ def builder_task(builder):
         return None
 
 
+def capture_task_baseline(rec, was_prompted):
+    """Baseline for a builder's first delivery, or None when not applicable or task.md is unreadable."""
+    if rec.get("mode") != "write" or not rec.get("branch"):
+        return None
+    if rec.get("task_baseline") is not None or was_prompted:
+        return None
+    parsed = builder_task(rec)
+    return task_baseline(parsed) if parsed else None
+
+
 def gate_refusal(rec):
     """Reason a read worker's joined gateable builder refuses a review prompt, or None."""
     builder = joined_builder(rec, need_branch=True)
@@ -958,9 +978,13 @@ def gate_refusal(rec):
     worktree = builder.get("worktree")
     worktree_missing = not worktree or not Path(worktree).is_dir()
     parsed = None if worktree_missing else builder_task(builder)
+    baseline = builder.get("task_baseline")
+    task_changed = False
     if not (parsed and parsed["commands"]):
+        if not worktree_missing and isinstance(baseline, dict) and baseline.get("commands"):
+            task_changed = True
         # A missing worktree hides task.md; a stored gate proves the builder was gateable.
-        if not (worktree_missing and builder.get("gate")):
+        elif not (worktree_missing and builder.get("gate")):
             return None
     if builder.get("paused"):
         return "builder_paused"
@@ -974,6 +998,8 @@ def gate_refusal(rec):
         return "git_failed"
     if status.stdout.strip():
         return "dirty"
+    if task_changed:
+        return "task_changed"
     return gate_check(builder.get("gate"), head.stdout.strip(), parsed["task_hash"])
 
 
@@ -1514,6 +1540,7 @@ def cmd_resume(a):
 def resume_worker(rec):
     was_paused = rec.get("paused", False)
     was_forced = rec.get("paused_forced", False)
+    was_prompted = rec.get("prompted_at") is not None
     worktree = Path(rec["worktree"])
     task = agent_dir(rec) / "task.md"
     if not worktree.is_dir():
@@ -1569,8 +1596,13 @@ def resume_worker(rec):
     prompted_at = time.time()
     # A read worker keeps its original baseline, so a reviewer crash does not forgive what it did before.
     before = rec["git_before"] if rec["mode"] == "read" and rec.get("git_before") else git_state(rec)
+    baseline = capture_task_baseline(rec, was_prompted)
+    if baseline is not None:
+        patch_record(rec["name"], task_baseline=baseline)
     prompted = send_text(rec["name"], message, check=False)
     if prompted.returncode != 0:
+        if baseline is not None:
+            patch_record(rec["name"], task_baseline=None)
         emit({"name": rec["name"], "status": "prompt_failed", "stderr": prompted.stderr.strip()[-300:]}, 1)
     patch_record(rec["name"], prompted_at=prompted_at, git_before=before, receipt=None, nudged_at=None,
                  paused=False, paused_forced=False, pause_sent_at=None,
@@ -1626,7 +1658,15 @@ def prompt_worker(rec, a):
     message = f"Read {rel} and do it. Write result.md with Status exactly one of succeeded, partial, failed, needs_input."
     if task.name == "task.md":
         message += progress_note(rec, dirty=False)
-    send_text(rec["name"], message)
+    baseline = capture_task_baseline(rec, rec.get("prompted_at") is not None)
+    if baseline is not None:
+        patch_record(rec["name"], task_baseline=baseline)
+    try:
+        send_text(rec["name"], message)
+    except SystemExit:
+        if baseline is not None:
+            patch_record(rec["name"], task_baseline=None)
+        raise
     # Saved only once the prompt reached the agent: a failed prompt spends no round and no time.
     changes = {
         "prompted_at": prompted_at, "git_before": before, "receipt": None, "nudged_at": None,
@@ -1650,8 +1690,8 @@ def cmd_gate(a):
     rec = load(a.name)
     name = rec["name"]
 
-    def refused(reason):
-        emit({"name": name, "status": "refused", "reason": reason})
+    def refused(reason, **extra):
+        emit({"name": name, "status": "refused", "reason": reason, **extra})
 
     if rec.get("mode") != "write" or not rec.get("branch"):
         refused("not_a_builder")
@@ -1687,8 +1727,24 @@ def cmd_gate(a):
         except (OSError, ValueError):
             refused("no_commands")
         parsed = parse_task(task_text)
+        current_baseline = task_baseline(parsed)
+        baseline = rec.get("task_baseline")
+        changes = {}
+        if baseline is not None:
+            for key in ("commands", "worker", "done_when"):
+                if baseline.get(key) != current_baseline[key]:
+                    changes[key] = {"before": baseline.get(key), "after": current_baseline[key]}
+        changed = baseline is not None and baseline.get("task_hash") != parsed["task_hash"]
+        accept = getattr(a, "accept_task", False)
+        if changed and not accept:
+            refused("task_changed", changes=changes)
+        if accept:
+            accepted = {"task_baseline": current_baseline}
+            if changed:
+                accepted["gate"] = None
+            patch_record(name, **accepted)
         if not parsed["commands"]:
-            refused("no_commands")
+            refused("no_commands", **({"changes": changes} if accept and changed else {}))
         n = max((int(m.group(1)) for p in adir.glob("gate-*.log")
                  if (m := GATE_LOG_RE.match(p.name))), default=0) + 1
         log_path = adir / f"gate-{n}.log"
@@ -1768,8 +1824,10 @@ def cmd_gate(a):
             "skipped": parsed["skipped"],
             "reasons": reasons,
             "missing_done_when": missing,
-            "warnings": [],
+            "warnings": ["no_task_baseline"] if baseline is None and not accept else [],
         }
+        if accept and changed:
+            out["changes"] = changes
         if status == "red":
             log_bytes = log_path.read_bytes()
             outputs_text = [log_bytes[start:end].decode("utf-8", errors="replace")
@@ -3592,6 +3650,8 @@ def main():
     s.add_argument("name", help="agent name")
     s.add_argument("--timeout", type=float, default=1800, metavar="SEC",
                    help="seconds per command before killing its process group (default: 1800)")
+    s.add_argument("--accept-task", action="store_true",
+                   help="save the current task.md as the baseline when it differs from the first prompt, then gate")
     s = sub.add_parser("merge", help="fast-forward a target branch to a gated and reviewed builder commit",
                        description="Fast-forward the checked-out target branch to a builder's HEAD only when that "
                                    "exact commit has a green gate and a complete current review.")
