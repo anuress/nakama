@@ -2514,6 +2514,29 @@ class NakamaTest(unittest.TestCase):
         self.assertEqual(self.record(builder["name"])["merged"],
                          {"into": "main", "head": head, "waived": "accepted risk"})
 
+    def test_merge_refuses_current_review_missing_a_done_when_mark(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. one\n2. two\n"
+        builder, _ = self.merge_setup(
+            task, result="Status: succeeded\nNext: review\n## Done when\n1. met\n2. met\n",
+            review_result="Status: succeeded\nNext: merge\n## Done when\n1. met\n")
+        self.assert_merge_refused(builder["name"], "not_reviewed", unsettled=[])
+
+    def test_merge_recovery_keeps_waiver(self):
+        task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
+        builder, _ = self.merge_setup(task)
+        head = self.wgit(builder["worktree"], "rev-parse", "HEAD")
+        rec_path = self.root / "records" / f"{builder['name']}.json"
+        rec = json.loads(rec_path.read_text())
+        rec["merge_started"] = {"into": "main", "head": head, "waived": "accepted risk"}
+        rec_path.write_text(json.dumps(rec))
+        self.wgit(self.root, "merge", "--ff-only", head)
+        rc, out = self.nakama("merge", builder["name"], "--into", "main")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((out["status"], out["recovered"], out["waived"]),
+                         ("merged", True, "accepted risk"))
+        self.assertEqual(self.record(builder["name"])["merged"],
+                         {"into": "main", "head": head, "waived": "accepted risk"})
+
     def test_merge_refuses_commit_after_review_and_closed_reviewer_counts(self):
         task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
         builder, rev = self.merge_setup(task)
@@ -5290,9 +5313,12 @@ Broken role.
         self.assertEqual(row["reviews"][0]["reviewer"], rev["name"])
 
     def test_report_works_with_worktree_removed_and_no_terminal_call(self):
+        self.env["NAKAMA_SESSION"] = "report-session"
         task = "## Acceptance\n```sh\ntrue\n```\n## Done when\n1. works\n"
         builder = self.gate_worker(task)
         self.assertEqual(self.nakama("gate", builder["name"])[1]["status"], "green")
+        rev = self.nakama("launch", "reviewer", "r", "--join", builder["name"])[1]
+        self.task(rev)
         shutil.rmtree(builder["worktree"])
         before = len(self.calls())
         rc, out = self.report()
@@ -5302,9 +5328,47 @@ Broken role.
         self.assertIsNone(row["head"])
         self.assertFalse(row["gate"]["current"])
         self.assertEqual(row["done_when"], [{"n": 1, "text": "works", "mark": None, "met_round": None}])
-        new_calls = self.calls()[before:]
-        self.assertEqual([c for c in new_calls if builder["name"] in json.dumps(c)
-                          or c[1:3] in (["agent", "get"], ["agent", "read"], ["agent", "prompt"])], [])
+        self.assertEqual(self.calls()[before:], [])
+
+    def test_report_lists_broken_task_as_error_row(self):
+        healthy = self.launch()
+        broken = self.launch()
+        state = Path(self.env["NAKAMA_STATE_DIR"])
+        loader = importlib.machinery.SourceFileLoader("nakama_report_error", str(NAKAMA))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        nakama = importlib.util.module_from_spec(spec)
+        emitted = []
+
+        def fake_emit(obj, code=0):
+            emitted.append(obj)
+            raise SystemExit(code)
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            loader.exec_module(nakama)
+            nakama.STATE_DIR = state
+            nakama.emit = fake_emit
+            real_report_task = nakama.report_task
+
+            def flaky_report_task(rec):
+                if rec["name"] == broken["name"]:
+                    raise AttributeError("bad field")
+                return real_report_task(rec)
+
+            nakama.report_task = flaky_report_task
+            with self.assertRaises(SystemExit):
+                nakama.cmd_report(SimpleNamespace(names=[], all=False))
+            rows = emitted[-1]["tasks"]
+            self.assertEqual([r["name"] for r in rows], sorted([healthy["name"], broken["name"]]))
+            by_name = {r["name"]: r for r in rows}
+            self.assertEqual(by_name[broken["name"]],
+                             {"name": broken["name"], "stage": "error",
+                              "error": "AttributeError: bad field"})
+            self.assertEqual(by_name[healthy["name"]]["stage"], "not_prompted")
+            with self.assertRaises(SystemExit):
+                nakama.cmd_report(SimpleNamespace(names=[broken["name"]], all=False))
+            self.assertEqual(emitted[-1]["tasks"],
+                             [{"name": broken["name"], "stage": "error",
+                               "error": "AttributeError: bad field"}])
 
     def test_report_selection_names_all_and_errors(self):
         a = self.launch()

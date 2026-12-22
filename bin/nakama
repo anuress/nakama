@@ -3090,8 +3090,9 @@ def cmd_report(a):
     for rec in sorted(selected, key=lambda r: r["name"]):
         try:
             tasks.append(report_task(rec))
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            tasks.append({"name": rec["name"], "stage": "error",
+                          "error": f"{type(exc).__name__}: {exc}"})
     emit({"tasks": tasks})
 
 
