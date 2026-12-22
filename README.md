@@ -22,10 +22,21 @@ prove it's done.
 
 The worker does the job, commits locally, and writes a `result.md` with a
 `Status:` line and its evidence. The orchestrator is waiting on that file. When
-it appears, it runs the repo's checks itself, then launches a reviewer on a
-different model. Findings go back to the builder as a `fix-N.md`, for at most
-two rounds. Then the work is merged or reported, and each worker's pane is torn
-down. Worktrees are kept until you remove them.
+it appears, the orchestrator runs `nakama gate`, which runs the fenced
+Acceptance block from `task.md` in the worker's worktree and records a green or
+red gate. It then launches a reviewer on a different model; `nakama prompt`
+refuses to start a reviewer for a gateable builder without a current green
+gate. Findings go back to the builder as a `fix-N.md`, for at most two rounds.
+Then the work is merged with `nakama merge` or reported, and each worker's pane
+is torn down. Worktrees are kept until you remove them.
+
+`nakama gate` runs the commands in the fenced `sh` block of a task's
+`## Acceptance` in the builder's worktree and records green or red; `nakama
+merge` fast-forwards the target branch to that exact gated and reviewed commit
+and returns a cleanup command. `nakama report` prints each builder's stage,
+gate, reviews, Done-when marks and merge state as JSON. `merge` never rebases,
+runs the gate or removes the worktree, and never merges a red or stale gate, a
+missing review, or a `not met` item without `--waive`.
 
 Nothing here assumes the workers are special. A worker is any coding agent CLI
 the terminal can run and read the state of, given a persona and a file to read.
@@ -131,6 +142,13 @@ nakama launch builder fix-login      # b1-fix-login: own tab, worktree on agent/
 $EDITOR <dir>/task.md                # format: skills/nakama/SKILL.md
 nakama prompt b1-fix-login task.md
 nakama wait b1-fix-login             # repeat while it says running
+nakama gate b1-fix-login             # run Acceptance; green before review
+nakama launch reviewer fix-login --join b1-fix-login
+$EDITOR <dir>/task.md                # reviewer task: git diff, Done when, gate log path
+nakama prompt r1-fix-login task.md   # gate_refused if the gate is not green at HEAD
+nakama wait r1-fix-login
+nakama merge b1-fix-login --into main # fast-forward target; returns cleanup
+nakama report b1-fix-login           # read-only JSON state
 nakama teardown b1-fix-login
 ```
 
