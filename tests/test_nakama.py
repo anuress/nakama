@@ -4471,6 +4471,36 @@ print(json.dumps({"result": {"agent": {"agent_status": "idle"}}}))
         self.assertNotIn("--tools", start)
         self.assertNotIn("--exclude-tools", start)
 
+    def test_role_pi_args_reach_pi_on_launch_and_resume_but_not_claude(self):
+        user = self.root / "userroles"
+        user.mkdir()
+        (user / "scout.md").write_text("---\npi_args: --no-skills --foo\n---\nYou scout.\n")
+        out = self.nakama("launch", "scout", "tip", "--no-worktree")[1]
+        Path(out["dir"], "task.md").write_text("## Goal\nx\n")
+        self.nakama("teardown", out["name"])
+        self.assertEqual(self.nakama("resume", out["name"])[1]["status"], "fresh_primed")
+        self.nakama("launch", "scout", "tip", "--no-worktree", "--kind", "claude")
+        launched, resumed, claude = [c for c in self.calls() if c[1:3] == ["agent", "start"]]
+        for start in (launched, resumed):
+            self.assertEqual(start[start.index("--tools"):],
+                             ["--tools", "+grep,+find,+ls", "--exclude-tools", "edit", "--no-skills", "--foo"])
+        self.assertNotIn("--no-skills", claude)
+        self.assertNotIn("--foo", claude)
+
+    def test_frontmatter_only_user_role_adds_pi_args_to_the_bundled_persona(self):
+        plain = self.nakama("launch", "builder", "tip", "--no-worktree")[1]
+        args = self.start_call()
+        self.assertEqual(args[args.index("--") + 1:],
+                         ["--approve", "--append-system-prompt", str(Path(plain["dir"], "persona.md"))])
+        user = self.root / "userroles"
+        user.mkdir()
+        (user / "builder.md").write_text("---\npi_args: --no-skills\n---\n")
+        out = self.nakama("launch", "builder", "tip", "--no-worktree")[1]
+        args = [c for c in self.calls() if c[1:3] == ["agent", "start"]][-1]
+        self.assertEqual(args[args.index("--") + 1:],
+                         ["--approve", "--append-system-prompt", str(Path(out["dir"], "persona.md")), "--no-skills"])
+        self.assertEqual(Path(out["dir"], "persona.md").read_text(), "You are a builder.\n")
+
     def test_kind_override_drops_the_roles_model(self):
         # A role's model names a model of its own kind; under another CLI it is meaningless.
         self.nakama("launch", "reviewer", "tip", "--no-worktree", "--kind", "pi")

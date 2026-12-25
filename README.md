@@ -205,6 +205,7 @@ role's persona, with the user roles directory taking precedence. Frontmatter fie
 | `names` | optional name pool |
 | `spawns` | optional; lets the role launch its own agents (off by default, so a worker can't recursively spawn a crew) |
 | `peers` | optional; lets the role message peers, not only the orchestrator (off by default) |
+| `pi_args` | optional; extra pi CLI flags, space-separated (e.g. `--no-skills`), passed on every pi launch of the role; ignored for claude |
 
 Claude workers always get an explicit `--permission-mode` (`acceptEdits` for
 write, `default` for read), because a user default of auto mode would override

@@ -187,6 +187,7 @@ def load_role(role):
         "names": [unquote(n.strip()) for n in names.split(",") if n.strip()],
         "spawns": meta.get("spawns", "").lower() in ("true", "yes"),
         "peers": meta.get("peers", "").lower() in ("true", "yes"),
+        "pi_args": meta.get("pi_args", "").split(),
         "path": str(path),
         "body": "\n\n".join(part for part in (common_body(), body.lstrip()) if part),
     }
@@ -1153,6 +1154,7 @@ def agent_args(rec, meta):
         args = ["--approve", "--append-system-prompt", meta["body"] if PI_PERSONA_AS_TEXT else str(persona)]
         if rec["mode"] == "read":
             args += PI_READ_ARGS
+        args += meta["pi_args"]
     else:
         args = ["--append-system-prompt-file", str(persona), *CLAUDE_FLAGS[rec["mode"]]]
     if rec.get("model"):

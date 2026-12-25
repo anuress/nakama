@@ -19,6 +19,7 @@ budget: 20           # minutes
 names: zoro, sanji   # optional pool: zoro-<slug>, sanji-<slug>, then zoro2-<slug>
 spawns: true         # optional: this role may run `nakama launch` itself (sub-orchestrator); off by default
 peers: true          # optional: this role may `nakama send` to peers, not only the orchestrator; off by default
+pi_args: --no-skills  # optional: extra pi CLI flags, space-separated; ignored when the kind is claude
 ---
 You are a reviewer: ...
 ```
