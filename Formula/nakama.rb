@@ -1,8 +1,8 @@
 class Nakama < Formula
   desc "Run a crew of coding agents in herdr or Rex tabs, one git worktree each"
   homepage "https://github.com/anuress/nakama"
-  url "https://github.com/anuress/nakama/archive/refs/tags/v0.1.16.tar.gz"
-  sha256 "703ddd010729d22a93c8fc61679d708be2459cef3fdb453968a60c96a4ae60bb"
+  url "https://github.com/anuress/nakama/archive/refs/tags/v0.1.17.tar.gz"
+  sha256 "6953c1074a6d2f68842f7e43e2ff5c2cb40cf1950f943fb73033dd69c9cd90bd"
   license "MIT"
   head "https://github.com/anuress/nakama.git", branch: "master"
 
