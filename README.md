@@ -160,8 +160,8 @@ With several workers running, `nakama wait <name>...` watches them all: run one
 background wait over all running workers. After `message`, run `nakama inbox`,
 act on it, and wait again on the same names (the sender is still running). After
 `running`, wait again on the same names. After a settled result, `gaps` or
-`tampered`, run `nakama inbox` too and leave that worker out until it is prompted
-again; leave a gone worker out until it is resumed; put a `blocked`, `stalled`
+`tampered`, run `nakama inbox` when `unread_mail` is above 0, and leave that
+worker out until it is prompted again; leave a gone worker out until it is resumed; put a `blocked`, `stalled`
 or `over_budget` worker back in once handled, or at the latest in the wait after
 the next one (nakama does not announce that a dialog was answered). Stop waiting
 only when every prompted worker has returned a settled result or was torn down.

@@ -492,8 +492,24 @@ class NakamaTest(unittest.TestCase):
         done_mail.write_text("done")
         rc, res = self.nakama("wait", out["name"], "--timeout", "5")
         self.assertEqual(res.get("status"), "succeeded", res)
+        self.assertEqual(res["unread_mail"], 1)
         self.assertTrue(done_mail.is_file())
         self.assertEqual(self.nakama("inbox", "--peek")[1]["messages"][0]["kind"], "done")
+        self.nakama("inbox")
+        self.assertEqual(self.nakama("wait", out["name"], "--timeout", "5")[1]["unread_mail"], 0)
+
+    def test_wait_counts_unread_mail_on_gaps_and_tampered(self):
+        builder, rev = self.read_review()
+        self.nakama("send", "orchestrator", "ask", self.msg("pick"), env={**self.env, "NAKAMA_AGENT": rev["name"]})
+        Path(rev["dir"], "result.md").write_text("Status: succeeded\nNext: merge\n## Done when\n1. met\n")
+        self.hook("post-settle", "echo gaps\nexit 1\n")
+        out = self.settle(rev)
+        self.assertEqual((out["status"], out["unread_mail"]), ("gaps", 1), out)
+
+        builder, rev = self.read_review()
+        Path(builder["worktree"], "oops.txt").write_text("x")
+        out = self.settle(rev)
+        self.assertEqual((out["status"], out["unread_mail"]), ("tampered", 1), out)
 
     def test_wait_keeps_pre_prompt_done_mail_and_returns_message(self):
         out = self.launch()
@@ -3414,7 +3430,7 @@ class NakamaTest(unittest.TestCase):
         self.set_state(status="idle")
         res = self.nakama("wait", out["name"], "--timeout", "5")[1]
         self.assertEqual(res, {"name": out["name"], "status": "succeeded", "rounds": 0,
-                               "result": self.result(out), "next": "review"})
+                               "result": self.result(out), "next": "review", "unread_mail": 0})
 
     def test_wait_single_name_json_failed_agent_gone(self):
         out = self.launch()

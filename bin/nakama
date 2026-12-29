@@ -2106,7 +2106,7 @@ def cmd_wait(a):
             status, next_hop, hint = fresh_result(rec)
             if status and state in ("idle", "done", None):
                 settled_done(rec, status, next_hop, hint,
-                             lambda s, r=rec, **extra: done_for(r, s, **extra))
+                             lambda s, r=rec, **extra: done_for(r, s, unread_mail=len(unread(me)), **extra))
         # Unread mail makes every wait return at once: read it with nakama inbox.
         if mail := unread(me):
             if multi:
